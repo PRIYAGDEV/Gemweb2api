@@ -17,6 +17,53 @@ No `pip install` needed. Single file: `gemini_web2api_extended.py`.
 
 ---
 
+## Install & run
+
+**Requirements:** Python 3.8+ and git. No `pip install` — the server uses
+the Python standard library only, and it's a single file.
+
+```bash
+git clone https://github.com/PRIYAGDEV/Gemweb2api.git
+cd Gemweb2api
+./run.sh            # or: python3 gemini_web2api_extended.py
+```
+
+The first run creates `config.json` from `config.example.json`
+automatically. The server then starts at:
+
+- **API:** `http://localhost:8081/v1`
+- **Dashboard:** `http://localhost:8081/dashboard`
+
+### Check it's working
+
+```bash
+curl http://localhost:8081/v1/models
+```
+
+You should see the full model list, including the Gemini 4 series
+(`gemini-4-carbon`, `gemini-4-neon`, `gemini-4-hydrogen`, `gemini-4-argon`).
+
+### Make your first chat call (OpenAI-compatible)
+
+```bash
+curl http://localhost:8081/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model": "gemini-4-neon", "messages": [{"role": "user", "content": "Hello"}]}'
+```
+
+The default model is `gemini-4-neon`. Point any OpenAI-compatible client
+at `http://localhost:8081/v1` with any API key (keys are managed in the
+dashboard under **API Keys**).
+
+### Notes
+
+- **Anonymous works** for Flash models out of the box — no account needed.
+- **For Pro models** (Carbon, Neon at full power) and higher limits, add a
+  Gemini Advanced account cookie — see
+  [Getting cookies](#getting-cookies-for-pro--higher-limits) below.
+- To run on another port: `./run.sh --port 9000` (or
+  `python3 gemini_web2api_extended.py --port 9000`).
+
 ## Quick start
 
 ```bash
