@@ -66,6 +66,8 @@ def main():
     # 1. Model registry
     check("registry has >= 10 models", len(gw.MODELS) >= 10, len(gw.MODELS))
     for name, cfg in gw.MODELS.items():
+        if cfg.get("kind", "chat") != "chat":
+            continue  # generation models: null context, checked later
         check("context window %s = %d" % (name, cfg["context_window"]),
               cfg["context_window"] >= 1048576)
         check("max output %s = %d" % (name, cfg["max_output_tokens"]),
@@ -127,6 +129,9 @@ def main():
                       "cookie_file": None, "log_requests": False,
                       "request_timeout_sec": 8, "retry_attempts": 1,
                       "data_dir": tempfile.mkdtemp(prefix="gw2a-test-")})
+    # Plan detection must never fetch a real page in tests; the media
+    # section overrides this seam with fixtures where it matters.
+    gw._fetch_account_app_page = lambda account, timeout=15: ""
     from http.server import ThreadingHTTPServer
     server = ThreadingHTTPServer(("127.0.0.1", 0), gw.Handler)
     port = server.server_address[1]
@@ -140,7 +145,10 @@ def main():
         ids = [m["id"] for m in body.get("data", [])]
         check("GET /v1/models lists registry", status == 200 and len(ids) == len(gw.MODELS), ids)
         check("models expose context_window", all(
-            m.get("context_window", 0) >= 1048576 for m in body["data"]))
+            m.get("context_window", 0) >= 1048576 for m in body["data"]
+            if m.get("kind", "chat") == "chat")
+            and all(m.get("context_window") is None for m in body["data"]
+                    if m.get("kind") in ("image", "video")))
         status, body = http(port, "GET", "/v1/models/gemini-3.1-pro")
         check("GET /v1/models/gemini-3.1-pro", status == 200
               and body["context_window"] == 1048576, body.get("context_window"))
@@ -352,15 +360,19 @@ def main():
             fake_results = cc.capture_all(validate=False)
         finally:
             cc._user_data_dirs = orig_dirs
-        check("synthetic profile captures all six cookies",
-              len(fake_results) == 1 and fake_results[0]["found"] == list(cc.REQUIRED_COOKIES)
+        check("synthetic profile captures the legacy six cookies",
+              len(fake_results) == 1
+              and fake_results[0]["found"] == [n for n in cc.SESSION_COOKIES
+                                               if n in vals]
+              and fake_results[0]["missing"] == []
               and fake_results[0]["cookie"] == built, fake_results)
         check("capture public result hides cookie values",
               "secretvalue123" not in json.dumps(cc.public_result(fake_results[0])))
         # Endpoint: mock the capture, never touch a real browser profile
         fake_capture = [{
             "browser": "Chrome", "profile": "Default", "path": "/tmp/fake",
-            "found": list(cc.REQUIRED_COOKIES), "missing": [],
+            "found": [n for n in cc.SESSION_COOKIES if n in vals],
+            "missing": [],
             "cookie": built, "validated": True,
             "validation_detail": "app page loaded as signed-in", "error": None,
         }]
@@ -894,12 +906,13 @@ def main():
         gw.CONFIG["port"] = 8081
         try:
             status, body = http(port, "GET", "/v1/models", headers=admin)
-            check("every model exposes image+video support and a localhost base_url",
+            check("chat models expose image+video input, all a localhost base_url",
                   status == 200 and len(body.get("data", [])) == len(gw.MODELS)
                   and all(m.get("supports_image") is True
                           and m.get("supports_video") is True
-                          and m.get("base_url") == "http://localhost:8081/v1"
-                          for m in body["data"]), body)
+                          for m in body["data"] if m.get("kind") == "chat")
+                  and all(m.get("base_url") == "http://localhost:8081/v1"
+                          for m in body["data"]), status)
             status, body = http(port, "GET", "/v1/models/gemini-4-carbon", headers=admin)
             check("gemini-4-carbon exposes capabilities + base_url",
                   status == 200 and body.get("supports_video") is True
@@ -1749,6 +1762,615 @@ def main():
                   "page-diagnostics", "page-audit", 'href="/docs"', "keyModels",
                   "keyRpm", "skillEditorContent", "exportSettings",
                   "importSettings", "affinity", "updateNotice")), status)
+        check("dashboard GUI: shell/plans/media models",
+              status == 200 and all(x in body for x in (
+                  "Nano Banana", "Create image", "Create video",
+                  "Google AI Pro", "plan_override", "/chat#image",
+                  "/chat#video", "gw2a_theme", "data-theme")), status)
+        status, body = http(port, "GET", "/chat")
+        check("chat GUI: modes/media/plan",
+              status == 200 and all(x in body for x in (
+                  "Create image", "Create video", "/v1/images/generations",
+                  "/v1/videos/generations", "nano-banana-3", "/v1/plan",
+                  "auto_fallback", "data-theme")), status)
+        status, body = http(port, "GET", "/docs")
+        check("docs GUI: media/plans snippets",
+              status == 200 and all(x in body for x in (
+                  "nano-banana-3", "/v1/images/generations",
+                  "/v1/videos/generations", "Nano Banana", "/v1/plan",
+                  "auto_fallback")), status)
+
+        # 20. Image / video generation, Google AI plans, modern cookies.
+        # Fresh data dir so account plans are exactly what this section
+        # sets up; upstream is mocked at gw._media_upstream (the single
+        # seam), uploads/downloads/validation at their seams too.
+        gw.CONFIG["data_dir"] = tempfile.mkdtemp(prefix="gw2a-media-")
+        gw.CONFIG["api_keys"] = ["sk-test"]
+        gw._account_active.clear()
+
+        def media_raw(text, extra=""):
+            inner = ["p" * 200, None, None, None, [["rc_1", [text]]]]
+            line = json.dumps([["wrb.fr", None, json.dumps(inner)]])
+            return ")]}'\n" + line + "\n" + extra
+
+        IMG1 = "https://lh3.googleusercontent.com/gg-dl/AbC123token"
+        IMG2 = "https://lh3.googleusercontent.com/gg-dl/XyZ789token"
+        VID = ("https://contribution.usercontent.google.com/download"
+               "?c=tok123&filename=video.mp4")
+        upstream_replies, upstream_calls = [], []
+        orig_media_upstream = gw._media_upstream
+        orig_download = gw._download_generated_media
+        orig_upload_media = gw.upload_media
+
+        def fake_upstream(prompt, cfg, file_refs=None, timeout=None):
+            upstream_calls.append({
+                "prompt": prompt, "refs": file_refs,
+                "account_id": getattr(gw._request_ctx, "account_id", None)})
+            return upstream_replies.pop(0) if upstream_replies else \
+                media_raw("I could not make that.")
+
+        gw._media_upstream = fake_upstream
+        gw.upload_media = lambda data, filename="media", mime_type=None: \
+            "/fake-ref/%d" % len(data)
+        try:
+            # Registry shape with nothing connected: never locked.
+            status, body = http(port, "GET", "/v1/models", headers=admin)
+            by_id = {m["id"]: m for m in body["data"]}
+            check("registry kinds + defaults",
+                  by_id["nano-banana-3"]["kind"] == "image"
+                  and by_id["nano-banana-3"]["default_for"] == "image"
+                  and by_id["gemini-omni-1.2-flash"]["default_for"] == "video"
+                  and by_id["gemini-4-neon"]["default_for"] == "chat"
+                  and by_id["gemini-4-neon"]["display_name"] == "Gemini 4 Neon"
+                  and sum(1 for m in body["data"] if m["kind"] == "image") == 7
+                  and sum(1 for m in body["data"] if m["kind"] == "video") == 4,
+                  sorted(by_id))
+            nb3 = by_id["nano-banana-3"]
+            check("Nano Banana 3 capabilities + null context",
+                  nb3["context_window"] is None
+                  and nb3["capabilities"]["transparent_background"] is True
+                  and nb3["capabilities"]["max_images"] == 10
+                  and nb3["capabilities"]["resolutions"] == ["1K", "2K", "4K", "8K"]
+                  and nb3["plan_limits"]["free"]["max_images"] == 4
+                  and nb3["plan_limits"]["pro"]["max_images"] == 10
+                  and nb3["available"] is None, nb3)
+            check("Veo honesty + Omni plan in models",
+                  "may not be reachable" in
+                  by_id["veo-3.1"]["capabilities"]["notes"].lower()
+                  and by_id["gemini-omni-1.2-flash"]["required_plan"] == "pro"
+                  and by_id["gemini-omni-1.2-flash"]["plan_limits"]["free"] is None
+                  and by_id["gemini-omni-1.2-flash"]["plan_limits"]["ultra"]
+                      ["max_video_seconds"] == 15
+                  and by_id["nano-banana-pro"]["required_plan"] == "pro")
+            status, body = http(port, "GET", "/v1/models/nano-banana-3",
+                                headers=admin)
+            check("GET /v1/models/nano-banana-3",
+                  status == 200 and body["kind"] == "image", body.get("kind"))
+            status, body = http(port, "GET", "/v1beta/models", headers=admin)
+            beta = {m["name"]: m for m in body["models"]}
+            check("v1beta lists media with kind, not fake generateContent",
+                  beta["models/nano-banana-3"]["kind"] == "image"
+                  and beta["models/nano-banana-3"]["supportedGenerationMethods"]
+                      == ["generateImages"]
+                  and beta["models/gemini-4-neon"]["inputTokenLimit"] == 1048576)
+            status, body = http(port, "GET", "/v1/plan", headers=admin)
+            check("/v1/plan with no accounts",
+                  status == 200 and body["best_plan"] is None
+                  and body["accounts_healthy"] == 0
+                  and body["limits"]["max_images"] == 4, body)
+            status, body = http(port, "POST", "/v1/images/generations",
+                                {"prompt": "a panda"}, headers=admin)
+            check("image with no account is a clear 503",
+                  status == 503 and body["error"]["code"] == "no_healthy_account"
+                  and "dashboard" in body["error"]["message"], (status, body))
+            status, body = http(port, "POST", "/v1/videos/generations",
+                                {"prompt": "waves"}, headers=admin)
+            check("video with no account is a clear 503",
+                  status == 503 and "paid Google AI plan" in body["error"]["message"],
+                  (status, body))
+            status, body = http(port, "POST", "/v1/images/generations",
+                                {"prompt": "x"})
+            check("image endpoint requires auth", status == 401, status)
+            for payload, path, label in (
+                    ({"model": "no-such-image", "prompt": "x"},
+                     "/v1/images/generations", "unknown media model 400 lists valid"),
+                    ({"model": "gemini-4-neon", "prompt": "x"},
+                     "/v1/images/generations", "chat model on image endpoint 400"),
+                    ({"model": "gemini-omni-1.2-flash", "prompt": "x"},
+                     "/v1/images/generations", "video model on image endpoint 400"),
+                    ({"model": "nano-banana-3", "prompt": "x"},
+                     "/v1/videos/generations", "image model on video endpoint 400"),
+                    ({}, "/v1/images/generations", "missing prompt 400"),
+                    ({"prompt": "x", "n": 99}, "/v1/images/generations", "n over model max 400"),
+                    ({"prompt": "x", "aspect_ratio": "7:5"},
+                     "/v1/images/generations", "bad aspect 400"),
+                    ({"prompt": "x", "response_format": "tiff"},
+                     "/v1/images/generations", "bad response_format 400"),
+                    ({"prompt": "x", "duration": 99},
+                     "/v1/videos/generations", "bad duration 400"),
+                    ({"prompt": "x", "model": "imagen-4", "image": "data:image/png;base64,iVBORw0KGgo="},
+                     "/v1/images/edits", "imagen edit 400")):
+                status, body = http(port, "POST", path, payload, headers=admin)
+                check(label, status == 400 and body.get("error"), (status, body))
+            status, body = http(port, "POST", "/v1/images/generations",
+                                {"model": "no-such-image", "prompt": "x"},
+                                headers=admin)
+            check("unknown media error names nano-banana-3",
+                  "nano-banana-3" in body["error"]["message"], body)
+            status, body = http(port, "POST", "/v1/chat/completions",
+                                {"model": "nano-banana-3",
+                                 "messages": [{"role": "user", "content": "hi"}]},
+                                headers=admin)
+            check("media model in chat is a clear 400, not a fallback",
+                  status == 400
+                  and "/v1/images/generations" in body["error"]["message"],
+                  (status, body))
+            name, _c, _e = gw.resolve_model("totally-unknown-chat-id")
+            check("unknown CHAT model still falls back (unchanged)",
+                  name == gw.DEFAULT_MODEL)
+
+            # Plan detection fixtures: structured evidence only.
+            def detect(html):
+                return gw._detect_plan_from_html(html)
+            check("detect free/pro/ultra/plus from structured markers",
+                  detect('{"SNlM0e":"t","subscriptionTier":"FREE"}') == "free"
+                  and detect('{"SNlM0e":"t","currentPlan":"GOOGLE_AI_PRO"}') == "pro"
+                  and detect('{"SNlM0e":"t","isUltraSubscriber":true}') == "ultra"
+                  and detect('{"SNlM0e":"t"} Your current plan is Google AI Plus') == "plus")
+            check("upsell banners never classify free as pro",
+                  detect('{"SNlM0e":"t","upsellPlan":"GOOGLE_AI_PRO",'
+                         '"availablePlans":"PRO","pricingTier":"ULTRA"} '
+                         'Upgrade to Google AI Pro for Nano Banana Pro! '
+                         'Google AI Ultra available now.') == "unknown")
+            check("weak/signed-out/conflicting evidence is unknown",
+                  detect('{"SNlM0e":"t"}') == "unknown"
+                  and detect('{"currentPlan":"GOOGLE_AI_PRO"}') == "unknown"
+                  and detect('{"SNlM0e":"t","subscriptionTier":"FREE",'
+                             '"currentPlan":"GOOGLE_AI_PRO"}') == "unknown")
+
+            # Ted's exact Brave case: SSID + SAPISID + __Secure-1PSID
+            # (+ modern stack), no SID/HSID/APISID. Must connect.
+            modern_vals = {"SSID": "m1", "SAPISID": "modernsecret1",
+                           "__Secure-1PSID": "m3", "__Secure-1PSIDTS": "m4",
+                           "__Secure-1PSIDCC": "m5", "SIDCC": "m6",
+                           "__Secure-3PSID": "m7"}
+            modern_cookie = cc.build_cookie_string(modern_vals)
+            check("modern cookie string keeps modern stack, stable order",
+                  cc.parse_cookie_string(modern_cookie) == modern_vals
+                  and modern_cookie.index("SAPISID=") < modern_cookie.index("__Secure-1PSID="),
+                  modern_cookie)
+            check("cookie identity falls back to 1PSID hash",
+                  cc.cookie_identity("__Secure-1PSID=abc").startswith("__Secure-1PSID:")
+                  and "abc" not in cc.cookie_identity("__Secure-1PSID=abc")
+                  and cc.cookie_identity("SID=x") is None)
+            cc.validate_cookie_string = lambda s, timeout=15: (True, "signed in")
+            try:
+                status, body = http(port, "POST", "/admin/capture-cookies",
+                                    {"cookie": modern_cookie,
+                                     "label": "Brave modern",
+                                     "source": "extension"}, headers=admin)
+                check("modern-only Brave session connects (no SID/HSID/APISID)",
+                      status == 201 and body.get("ok") is True
+                      and "modernsecret1" not in json.dumps(body), (status, body))
+                modern_id = body["account_id"]
+                status, body = http(port, "POST", "/admin/capture-cookies",
+                                    {"cookie": modern_cookie}, headers=admin)
+                check("modern session dedupes",
+                      status == 200 and body.get("already_exists") is True
+                      and body.get("account_id") == modern_id, body)
+                status, body = http(port, "POST", "/admin/capture-cookies",
+                                    {"cookie": "SSID=m1; SAPISID=onlysecret"},
+                                    headers=admin)
+                check("missing core cookie rejected with names, no values",
+                      status == 400 and "__Secure-1PSID" in body["error"]["message"]
+                      and "onlysecret" not in json.dumps(body), body)
+                cc.validate_cookie_string = lambda s, timeout=15: (
+                    False, "app page loaded but no signed-in session found")
+                status, body = http(
+                    port, "POST", "/admin/capture-cookies",
+                    {"cookie": cc.build_cookie_string(
+                        dict(modern_vals, SAPISID="rejectedsecret"))},
+                    headers=admin)
+                check("upstream rejection lists cookie NAMES only",
+                      status == 422 and "SAPISID" in body["error"]["message"]
+                      and "rejectedsecret" not in json.dumps(body), body)
+            finally:
+                cc.validate_cookie_string = orig_validate
+            # capture_all: a modern profile is complete
+            _orig_find, _orig_read = cc.find_browser_profiles, cc.read_profile_cookies
+            cc.find_browser_profiles = lambda: [{
+                "browser": "Brave", "profile": "Default",
+                "profile_dir": "/tmp/fake-brave", "cookies_db": "/tmp/x",
+                "local_state": "/tmp/y"}]
+            cc.read_profile_cookies = lambda profile: (dict(modern_vals), [])
+            try:
+                captured = cc.capture_all(validate=False)
+            finally:
+                cc.find_browser_profiles, cc.read_profile_cookies = _orig_find, _orig_read
+            check("capture_all treats a modern profile as complete",
+                  captured[0]["missing"] == [] and captured[0]["cookie"]
+                  and "__Secure-1PSIDTS" in captured[0]["found"], captured)
+
+            # Free-plan behaviour (manual override on the modern account)
+            status, body = http(port, "PATCH",
+                                "/admin/accounts/%s/plan" % modern_id,
+                                {"plan_override": "free"}, headers=admin)
+            check("manual plan override + account plan fields",
+                  status == 200 and body["plan"] == "free"
+                  and body["plan_source"] == "manual"
+                  and body["capabilities"]["max_images"] == 4
+                  and body["capabilities"]["video"] is False
+                  and body["capability_blocks"] == {}, body)
+            status, body = http(port, "PATCH",
+                                "/admin/accounts/%s/plan" % modern_id,
+                                {"plan_override": "platinum"}, headers=admin)
+            check("bad plan override is a 400", status == 400, status)
+            status, body = http(port, "GET", "/v1/models", headers=admin)
+            by_id = {m["id"]: m for m in body["data"]}
+            check("free account: NB3 available, Pro/Omni locked with reason",
+                  by_id["nano-banana-3"]["available"] is True
+                  and by_id["nano-banana-pro"]["available"] is False
+                  and "Google AI Pro" in by_id["nano-banana-pro"]["lock_reason"]
+                  and by_id["gemini-omni-1.2-flash"]["available"] is False
+                  and by_id["gemini-3-pro"]["available"] is True,  # chat never hard-gated
+                  by_id["nano-banana-pro"]["lock_reason"])
+            status, body = http(port, "GET", "/v1/plan", headers=admin)
+            check("/v1/plan free limits",
+                  body["best_plan"] == "free" and body["limits"]["video"] is False
+                  and body["limits"]["image_resolutions"] == ["1K"], body)
+
+            upstream_replies.append(media_raw(
+                "Here are your pandas! http://googleusercontent.com/image_generation_content/0",
+                extra=json.dumps({"x": [
+                    IMG1 + "=s256", IMG1 + "=s2048", IMG2,
+                    "https://lh3.googleusercontent.com/a/avatar123",
+                    "https://example.com/stock.jpg"]})))
+            status, body = http(port, "POST", "/v1/images/generations",
+                                {"prompt": "red pandas", "n": 2,
+                                 "aspect_ratio": "16:9"}, headers=admin)
+            check("image generation: dedup, full-size wins, text kept",
+                  status == 200 and body["model"] == "nano-banana-3"
+                  and [d["url"] for d in body["data"]] == [IMG1 + "=s2048", IMG2]
+                  and body["text"].startswith("Here are your pandas")
+                  and "image_generation_content" not in body["text"],
+                  (status, body))
+            check("generation prompt names model + options",
+                  "Nano Banana 3" in upstream_calls[-1]["prompt"]
+                  and "16:9" in upstream_calls[-1]["prompt"]
+                  and "exactly 2" in upstream_calls[-1]["prompt"])
+            upstream_replies.append(media_raw("one", extra=IMG1))
+            status, body = http(port, "POST", "/v1/images/generations",
+                                {"prompt": "x", "n": 4, "size": "1792x1024"},
+                                headers=admin)
+            check("fewer images than n returned honestly with a note",
+                  status == 200 and len(body["data"]) == 1
+                  and "1 image(s) of the 4" in body.get("note", "")
+                  and "16:9" in upstream_calls[-1]["prompt"], body)
+            gw._download_generated_media = lambda url, max_bytes=None: \
+                (b"\x89PNG\r\n\x1a\nfake", "image/png")
+            upstream_replies.append(media_raw("done", extra=IMG1))
+            status, body = http(port, "POST", "/v1/images/generations",
+                                {"prompt": "x", "response_format": "b64_json"},
+                                headers=admin)
+            gw._download_generated_media = orig_download
+            check("b64_json via mocked Google download",
+                  status == 200 and body["data"][0]["b64_json"]
+                  == base64.b64encode(b"\x89PNG\r\n\x1a\nfake").decode(), body)
+            for bad in ("https://evil.example/x.png",
+                        "https://127.0.0.1/x.png",
+                        "http://lh3.googleusercontent.com/gg-dl/x",
+                        "https://googleusercontent.com.evil.example/x"):
+                try:
+                    orig_download(bad)
+                    check("media download allowlist rejects %s" % bad, False)
+                except ValueError:
+                    check("media download allowlist rejects %s" % bad, True)
+            inline = gw._extract_generated_media(
+                media_raw("hi", extra="data:image/png;base64," + "QUJD" * 40),
+                "image")
+            check("inline base64 media extracted", len(inline["inline"]) == 1)
+            png_url = "data:image/png;base64," + base64.b64encode(
+                b"\x89PNG\r\n\x1a\ninput").decode()
+            upstream_replies.append(media_raw("edited", extra=IMG2))
+            status, body = http(port, "POST", "/v1/images/edits",
+                                {"prompt": "make it sunset", "image": png_url},
+                                headers=admin)
+            check("image edit JSON uploads the input and returns media",
+                  status == 200 and body["data"][0]["url"] == IMG2
+                  and upstream_calls[-1]["refs"]
+                  and "Edit the attached" in upstream_calls[-1]["prompt"],
+                  (status, body))
+            boundary = "gw2atestboundary"
+            mp = b""
+            for field, value in (("prompt", "add a hat"), ("n", "1"),
+                                 ("aspect_ratio", "1:1")):
+                mp += ("--%s\r\nContent-Disposition: form-data; name=\"%s\""
+                       "\r\n\r\n%s\r\n" % (boundary, field, value)).encode()
+            mp += ("--%s\r\nContent-Disposition: form-data; name=\"image\"; "
+                   "filename=\"in.png\"\r\nContent-Type: image/png\r\n\r\n"
+                   % boundary).encode() + b"\x89PNG\r\n\x1a\nmultipart" + \
+                ("\r\n--%s--\r\n" % boundary).encode()
+            upstream_replies.append(media_raw("hatted", extra=IMG1))
+            status, _h, data = raw_req(
+                "POST", "/v1/images/edits",
+                headers={"Authorization": "Bearer sk-test",
+                         "Content-Type": "multipart/form-data; boundary=%s"
+                                         % boundary},
+                body=mp)
+            check("image edit multipart/form-data",
+                  status == 200
+                  and json.loads(data)["data"][0]["url"] == IMG1
+                  and upstream_calls[-1]["refs"], (status, data[:200]))
+            upstream_replies.append(media_raw("I can't generate that image."))
+            status, body = http(port, "POST", "/v1/images/generations",
+                                {"prompt": "x"}, headers=admin)
+            check("text-only upstream is a clear 502, never fake media",
+                  status == 502 and body["error"]["code"] == "upstream_no_media"
+                  and "can't generate" in body["error"]["message"], body)
+            for payload, path, label, needle in (
+                    ({"prompt": "x", "n": 10}, "/v1/images/generations",
+                     "free n=10 plan_limit", "4 images"),
+                    ({"prompt": "x", "resolution": "2K"},
+                     "/v1/images/generations", "free 2K plan_limit", "Google AI Pro"),
+                    ({"prompt": "x", "model": "nano-banana-pro"},
+                     "/v1/images/generations", "free NB Pro plan_limit", "Nano Banana Pro"),
+                    ({"prompt": "x"}, "/v1/videos/generations",
+                     "free Omni plan_limit", "Google AI Pro"),
+                    ({"prompt": "x", "auto_fallback": True},
+                     "/v1/videos/generations",
+                     "no video fallback exists on free", "Google AI Pro")):
+                status, body = http(port, "POST", path, payload, headers=admin)
+                check(label, status == 403
+                      and body["error"]["code"] == "plan_limit"
+                      and needle in body["error"]["message"], (status, body))
+            upstream_replies.append(media_raw("fallback ok", extra=IMG1))
+            status, body = http(port, "POST", "/v1/images/generations",
+                                {"prompt": "x", "model": "nano-banana-pro",
+                                 "n": 10, "resolution": "2K",
+                                 "auto_fallback": True}, headers=admin)
+            check("auto_fallback substitutes + clamps, always reported",
+                  status == 200 and body["model"] == "nano-banana-3"
+                  and body["fallback"]["requested_model"] == "nano-banana-pro"
+                  and body["fallback"]["clamped"]["n"]["used"] == 4
+                  and body["fallback"]["clamped"]["resolution"]["used"] == "1K",
+                  (status, body))
+
+            # Per-key allowlist applies to media models too
+            _s, media_key = http(port, "POST", "/admin/keys",
+                                 {"name": "chat-only",
+                                  "allowed_models": ["gemini-4-neon"]},
+                                 headers=admin)
+            status, body = http(
+                port, "POST", "/v1/images/generations", {"prompt": "x"},
+                headers={"Authorization": "Bearer " + media_key["key"]})
+            check("key allowlist blocks media model with 403",
+                  status == 403
+                  and body["error"]["code"] == "model_not_allowed", body)
+
+            # Pro account: routing prefers the lowest sufficient plan
+            pro = gw.add_account("pro acc", cookie=cc.build_cookie_string(
+                dict(modern_vals, SAPISID="prosecret9")))
+            http(port, "PATCH", "/admin/accounts/%s/plan" % pro["id"],
+                 {"plan_override": "pro"}, headers=admin)
+            upstream_replies.append(media_raw("small", extra=IMG1))
+            http(port, "POST", "/v1/images/generations", {"prompt": "x"},
+                 headers=admin)
+            check("lowest sufficient plan: free runs a plain image",
+                  upstream_calls[-1]["account_id"] == modern_id,
+                  upstream_calls[-1]["account_id"])
+            upstream_replies.append(media_raw("big", extra=IMG1))
+            http(port, "POST", "/v1/images/generations",
+                 {"prompt": "x", "n": 10, "resolution": "2K"}, headers=admin)
+            check("pro account runs n=10 2K",
+                  upstream_calls[-1]["account_id"] == pro["id"])
+            upstream_replies.append(media_raw("pro image", extra=IMG2))
+            status, body = http(port, "POST", "/v1/images/generations",
+                                {"prompt": "x", "model": "nano-banana-pro"},
+                                headers=admin)
+            pro_now = next(a for a in gw.load_accounts() if a["id"] == pro["id"])
+            check("NB Pro success confirms the capability",
+                  status == 200
+                  and "nano_banana_pro" in pro_now["capabilities_confirmed"],
+                  pro_now.get("capabilities_confirmed"))
+            status, body = http(port, "GET", "/admin/status", headers=admin)
+            check("admin status plans + best_plan",
+                  body["plans"]["free"] == 1 and body["plans"]["pro"] == 1
+                  and body["best_plan"] == "pro"
+                  and body["models"]["image"] == 7, body)
+
+            # Video jobs: lifecycle, alias, wait, failure, pending
+            upstream_replies.append(media_raw(
+                "Your video is ready",
+                extra=json.dumps({"thumb": "https://lh3.googleusercontent.com/gg/thumb",
+                                  "v": VID.replace("=", "\\u003d").replace("&", "\\u0026")})))
+            status, job = http(port, "POST", "/v1/videos/generations",
+                               {"prompt": "waves at dawn", "duration": 8,
+                                "aspect_ratio": "16:9"}, headers=admin)
+            check("video job created 202",
+                  status == 202 and job["id"].startswith("vid_")
+                  and job["status"] in ("queued", "running", "succeeded"),
+                  (status, job))
+            for _ in range(60):
+                _s, job = http(port, "GET", "/v1/videos/" + job["id"],
+                               headers=admin)
+                if job["status"] in ("succeeded", "failed"):
+                    break
+                time.sleep(0.1)
+            check("video job succeeds with the download URL, not the thumbnail",
+                  job["status"] == "succeeded"
+                  and job["data"] == [{"url": VID}]
+                  and job["error"] is None, job)
+            check("video lease released after the upstream call",
+                  gw._account_active == {}, gw._account_active)
+            jobs_text = open(gw._video_jobs_path(), encoding="utf-8").read()
+            check("job store has no cookies or keys",
+                  "prosecret9" not in jobs_text
+                  and "modernsecret1" not in jobs_text
+                  and "sk-test" not in jobs_text)
+            status, _b = http(port, "GET", "/v1/videos/vid_nope", headers=admin)
+            check("unknown video job 404", status == 404, status)
+            upstream_replies.append(media_raw("ready", extra=VID))
+            status, job = http(port, "POST", "/v1/videos",
+                               {"prompt": "x", "wait": True}, headers=admin)
+            check("POST /v1/videos alias + wait:true",
+                  status == 200 and job["status"] == "succeeded", job)
+            status, body = http(port, "POST", "/v1/videos/generations",
+                                {"prompt": "x", "duration": 15}, headers=admin)
+            check("15s on Pro is a plan_limit naming Ultra",
+                  status == 403 and "Ultra" in body["error"]["message"], body)
+            upstream_replies.append(media_raw("clamped", extra=VID))
+            status, job = http(port, "POST", "/v1/videos/generations",
+                               {"prompt": "x", "duration": 15,
+                                "auto_fallback": True, "wait": True},
+                               headers=admin)
+            check("video auto_fallback clamps 15s -> 10s, reported",
+                  status == 200 and job["status"] == "succeeded"
+                  and job["fallback"]["clamped"]["duration"] == {
+                      "requested": 15, "used": 10}, job)
+            upstream_replies.append(media_raw("No video for you today."))
+            status, job = http(port, "POST", "/v1/videos/generations",
+                               {"prompt": "x", "wait": True}, headers=admin)
+            check("text-only video job fails cleanly",
+                  job["status"] == "failed"
+                  and job["error"]["code"] == "upstream_no_media", job)
+            upstream_replies.append(media_raw(
+                "I'm generating your video. This could take a few minutes, "
+                "so check back to see when your video is ready."))
+            status, job = http(port, "POST", "/v1/videos/generations",
+                               {"prompt": "x", "wait": True}, headers=admin)
+            check("async pending video reported honestly",
+                  job["status"] == "failed"
+                  and job["error"]["code"] == "upstream_pending"
+                  and "gemini.google.com" in job["error"]["message"], job)
+
+            # Learned paywall: Veo blocked, then Renew clears + detects
+            upstream_replies.append(media_raw(
+                "Veo is only available with a Google AI Pro subscription. "
+                "Upgrade to Google AI Pro to continue."))
+            status, job = http(port, "POST", "/v1/videos/generations",
+                               {"prompt": "x", "model": "veo-3.1",
+                                "wait": True}, headers=admin)
+            pro_now = next(a for a in gw.load_accounts() if a["id"] == pro["id"])
+            check("clear paywall learned as a capability block",
+                  job["error"]["code"] == "upstream_paywall"
+                  and "veo_video" in pro_now["capability_blocks"], job)
+            status, body = http(port, "POST", "/v1/videos/generations",
+                                {"prompt": "x", "model": "veo-3.1"},
+                                headers=admin)
+            check("blocked capability refused locally with the reason",
+                  status == 403
+                  and body["error"]["code"] == "capability_blocked", body)
+            cc.validate_cookie_string = lambda s, timeout=15: (True, "signed in")
+            _orig_fetch_page = gw._fetch_account_app_page
+            gw._fetch_account_app_page = lambda account, timeout=15: \
+                '{"SNlM0e":"t","currentPlan":"GOOGLE_AI_PRO"} Upgrade to Ultra!'
+            try:
+                status, body = http(
+                    port, "POST", "/admin/accounts/%s/renew" % pro["id"], {},
+                    headers=admin)
+            finally:
+                cc.validate_cookie_string = orig_validate
+                gw._fetch_account_app_page = _orig_fetch_page
+            check("renew clears blocks and re-detects the plan",
+                  status == 200 and body["capability_blocks"] == {}
+                  and body["plan_detected"] == "pro"
+                  and body["plan_checked_at"], body)
+            status, body = http(port, "PATCH",
+                                "/admin/accounts/%s/plan" % pro["id"],
+                                {"plan_override": "free"}, headers=admin)
+            check("manual override wins over detected pro",
+                  body["plan"] == "free" and body["plan_source"] == "manual"
+                  and body["plan_detected"] == "pro", body)
+            status, body = http(port, "PATCH",
+                                "/admin/accounts/%s/plan" % pro["id"],
+                                {"plan_override": "auto"}, headers=admin)
+            check("auto returns to the detected plan",
+                  body["plan"] == "pro" and body["plan_source"] == "detected",
+                  body)
+            # Restart recovery
+            gw._save_video_job({"id": "vid_restart", "status": "running",
+                                "model": "gemini-omni-1.2-flash",
+                                "prompt": "x", "created_at": int(time.time()),
+                                "updated_at": int(time.time()), "data": [],
+                                "text": "", "error": None, "fallback": None})
+            gw._recover_video_jobs()
+            recovered = gw._get_video_job("vid_restart")
+            check("interrupted job fails clearly on restart, never re-runs",
+                  recovered["status"] == "failed"
+                  and recovered["error"]["code"] == "server_restarted",
+                  recovered)
+            status, spec = http(port, "GET", "/openapi.json")
+            check("OpenAPI has media + plan paths and schemas",
+                  all(p in spec["paths"] for p in (
+                      "/v1/images/generations", "/v1/images/edits",
+                      "/v1/videos/generations", "/v1/videos/{id}",
+                      "/v1/plan", "/admin/accounts/{id}/plan"))
+                  and "VideoJob" in spec["components"]["schemas"])
+            status, diag = http(port, "GET",
+                                "/admin/diagnostics?network=false",
+                                headers=admin)
+            check("diagnostics model kinds + plans",
+                  diag["models"]["by_kind"]["image"] == 7
+                  and diag["plans"]["best_plan"] == "pro", diag.get("plans"))
+
+            # Unknown plan: attempts allowed, never locked on a guess
+            gw.CONFIG["data_dir"] = tempfile.mkdtemp(prefix="gw2a-unknown-")
+            unknown = gw.add_account("unknown acc",
+                                     cookie=cc.build_cookie_string(
+                                         dict(modern_vals,
+                                              SAPISID="unknownsecret")))
+            status, body = http(port, "GET", "/v1/models", headers=admin)
+            by_id = {m["id"]: m for m in body["data"]}
+            check("unknown plan models are null-available, not locked",
+                  by_id["gemini-omni-1.2-flash"]["available"] is None
+                  and by_id["nano-banana-pro"]["lock_reason"] is None)
+            gw.CONFIG["plan_try_unknown"] = False
+            status, body = http(port, "POST", "/v1/videos/generations",
+                                {"prompt": "x"}, headers=admin)
+            gw.CONFIG["plan_try_unknown"] = True
+            check("plan_try_unknown=false refuses with the override hint",
+                  status == 403
+                  and "dashboard (Accounts -> Plan)" in body["error"]["message"],
+                  body)
+            upstream_replies.append(media_raw("unknown but works", extra=VID))
+            status, job = http(port, "POST", "/v1/videos/generations",
+                               {"prompt": "x", "wait": True}, headers=admin)
+            check("unknown plan may attempt Omni; success is learned",
+                  job["status"] == "succeeded"
+                  and "omni_video" in next(
+                      a for a in gw.load_accounts()
+                      if a["id"] == unknown["id"])["capabilities_confirmed"],
+                  job)
+            # Bulk + manual modern cookies
+            status, body = http(
+                port, "POST", "/admin/accounts/import",
+                {"text": "Bulk modern | %s\nSSID=x; SAPISID=bulksecretx\n"
+                         % cc.build_cookie_string(
+                             dict(modern_vals, SAPISID="bulkmodern1"))},
+                headers=admin)
+            check("bulk import accepts modern, rejects missing core by name",
+                  status == 201 and len(body["created"]) == 1
+                  and len(body["errors"]) == 1
+                  and "__Secure-1PSID" in body["errors"][0]["error"]
+                  and "bulksecretx" not in json.dumps(body), body)
+            status, body = http(
+                port, "POST", "/admin/accounts",
+                {"label": "Manual modern",
+                 "cookie": cc.build_cookie_string(
+                     dict(modern_vals, SAPISID="manualmodern1"))},
+                headers=admin)
+            check("manual add accepts a modern session",
+                  status == 201 and body["plan"] == "unknown", (status, body))
+            status, body = http(port, "POST", "/admin/accounts",
+                                {"label": "bad", "cookie": "SID=a; HSID=b"},
+                                headers=admin)
+            check("manual add rejects missing core clearly",
+                  status == 400
+                  and "__Secure-1PSID" in body["error"]["message"], body)
+        finally:
+            gw._media_upstream = orig_media_upstream
+            gw._download_generated_media = orig_download
+            gw.upload_media = orig_upload_media
 
         gw.CONFIG["api_keys"] = []
     finally:

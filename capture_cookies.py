@@ -2,8 +2,15 @@
 """Automatic Gemini cookie capture from a local Chromium browser.
 
 Reads the signed-in Google session out of Chrome / Edge / Brave profile
-directories so you don't have to copy SID/HSID/SSID/APISID/SAPISID/
-__Secure-1PSID out of DevTools by hand.
+directories so you don't have to copy cookies out of DevTools by hand.
+
+Only TWO cookies are required: ``__Secure-1PSID`` and ``SAPISID``.
+Modern Google sessions (seen live in Brave, Dec 2026) often have no
+SID/HSID/APISID at all — the old six-cookie checklist rejected a
+perfectly signed-in Pro account. Legacy cookies are included when
+present, modern session cookies (__Secure-1PSIDTS, __Secure-1PSIDCC,
+__Secure-3PSID, SIDCC, ...) are collected too, and the live signed-in
+check against gemini.google.com is the judge, not a checklist.
 
 How it works
 ------------
@@ -12,8 +19,9 @@ How it works
    macOS and Linux.
 2. Copies each profile's locked ``Cookies`` SQLite database to a temp
    file first — the live file is never opened, so the browser can stay
-   running — and reads the six Gemini cookies for ``.google.com`` /
-   ``gemini.google.com``.
+   running — and reads the known Gemini session cookies for
+   ``.google.com`` / ``google.com`` / ``gemini.google.com`` (plus the
+   host-only ``__Host-`` login cookies on ``accounts.google.com``).
 3. Decrypts Chrome's ``v10`` cookie values with pure-Python AES
    (standard library only — no ``openssl``, no pip packages):
 
@@ -74,8 +82,37 @@ import tempfile
 import urllib.error
 import urllib.request
 
-REQUIRED_COOKIES = ("SID", "HSID", "SSID", "APISID", "SAPISID", "__Secure-1PSID")
-COOKIE_HOSTS = (".google.com", "google.com", ".gemini.google.com", "gemini.google.com")
+# The two cookies a Gemini session cannot work without. Everything
+# else is optional and included when present: legacy SID/HSID/SSID/
+# APISID (modern profiles often lack the first three), and the modern
+# __Secure-/SIDCC session stack Google sets on .google.com today, plus
+# the host-only __Host- login cookies when a profile has them. NID and
+# other preference/advertising cookies are deliberately NOT collected.
+CORE_COOKIES = ("__Secure-1PSID", "SAPISID")
+LEGACY_COOKIES = ("SID", "HSID", "SSID", "APISID")
+MODERN_COOKIES = (
+    "__Secure-1PSIDTS", "__Secure-1PSIDCC", "__Secure-1PAPISID",
+    "__Secure-3PSID", "__Secure-3PSIDTS", "__Secure-3PSIDCC",
+    "__Secure-3PAPISID", "SIDCC", "__Host-1PLSID", "__Host-3PLSID",
+)
+# Canonical order for the stored cookie string (stable, all present).
+SESSION_COOKIES = (
+    "SID", "HSID", "SSID", "APISID", "SAPISID", "SIDCC",
+    "__Secure-1PSID", "__Secure-1PSIDTS", "__Secure-1PSIDCC",
+    "__Secure-1PAPISID", "__Secure-3PSID", "__Secure-3PSIDTS",
+    "__Secure-3PSIDCC", "__Secure-3PAPISID",
+    "__Host-1PLSID", "__Host-3PLSID",
+)
+# Backwards-compatible name: what is REQUIRED is now just the core.
+REQUIRED_COOKIES = CORE_COOKIES
+COOKIE_HOSTS = (".google.com", "google.com", ".gemini.google.com",
+                "gemini.google.com", "accounts.google.com")
+# When the same name exists on several hosts, the .google.com session
+# cookie is the one Gemini sees; __Host- cookies are host-only by
+# definition, so their own host wins for them.
+_HOST_PREFERENCE = {".google.com": 0, "gemini.google.com": 1,
+                    ".gemini.google.com": 1, "google.com": 2,
+                    "accounts.google.com": 3}
 GEMINI_APP_URL = "https://gemini.google.com/app"
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
 
@@ -89,9 +126,24 @@ class CaptureError(Exception):
 # ---------------------------------------------------------------------------
 
 def build_cookie_string(values):
-    """Build the canonical ``"SID=…; HSID=…; …"`` string from a dict."""
+    """Canonical cookie string: known session cookies only, stable
+    order, every one that is present (core + legacy + modern)."""
     return "; ".join("%s=%s" % (name, values[name])
-                     for name in REQUIRED_COOKIES if name in values)
+                     for name in SESSION_COOKIES if values.get(name))
+
+
+def cookie_identity(cookie_str):
+    """Stable dedup identity for a session, as a hash (never a value).
+
+    SAPISID when present, else __Secure-1PSID. Returns None when the
+    string has neither core cookie.
+    """
+    pairs = parse_cookie_string(cookie_str or "")
+    for name in ("SAPISID", "__Secure-1PSID"):
+        if pairs.get(name):
+            return "%s:%s" % (name, hashlib.sha256(
+                pairs[name].encode("utf-8")).hexdigest())
+    return None
 
 
 def parse_cookie_string(cookie_str):
@@ -523,7 +575,7 @@ def _decrypt_value(encrypted, profile):
 # ---------------------------------------------------------------------------
 
 def read_profile_cookies(profile):
-    """Read + decrypt the six Gemini cookies from one profile.
+    """Read + decrypt the known Gemini session cookies from one profile.
 
     Returns (values_dict, diagnostics_list). The profile's live Cookies
     DB is copied to a temp file first and never opened directly.
@@ -550,18 +602,33 @@ def read_profile_cookies(profile):
                 os.unlink(tmp_path)
             except OSError:
                 pass
+    candidates = {}
     for host, name, encrypted in rows:
-        if name not in REQUIRED_COOKIES or host not in COOKIE_HOSTS:
+        if name not in SESSION_COOKIES or host not in COOKIE_HOSTS:
             continue
-        if name in values:
-            continue
+        if name.startswith("__Host-"):
+            # Host-only login cookies: only meaningful from their own
+            # host, never from a dotted parent domain.
+            if host.startswith("."):
+                continue
+            rank = 0
+        elif host == "accounts.google.com":
+            continue  # the .google.com session is the one Gemini sees
+        else:
+            rank = _HOST_PREFERENCE.get(host, 9)
+        if name not in candidates or rank < candidates[name][0]:
+            candidates[name] = (rank, encrypted)
+    for name, (_rank, encrypted) in candidates.items():
         if encrypted is None:
             diagnostics.append("%s: empty value in DB" % name)
             continue
         try:
-            values[name] = _decrypt_value(bytes(encrypted), profile)
+            value = _decrypt_value(bytes(encrypted), profile)
         except CaptureError as exc:
             diagnostics.append("%s: %s" % (name, exc))
+            continue
+        if value:
+            values[name] = value
     return values, diagnostics
 
 
@@ -589,7 +656,9 @@ def validate_cookie_string(cookie_str, timeout=15):
         return False, "gemini.google.com returned HTTP %d" % status
     if "SNlM0e" in body:
         return True, "app page loaded as signed-in"
-    return False, "app page loaded but no signed-in session found"
+    names = [n for n in SESSION_COOKIES if parse_cookie_string(cookie_str).get(n)]
+    return False, ("app page loaded but no signed-in session found "
+                   "(cookie names sent: %s)" % (", ".join(names) or "none"))
 
 
 def capture_all(validate=True, browsers=None):
@@ -609,15 +678,17 @@ def capture_all(validate=True, browsers=None):
             "profile": profile["profile"],
             "path": profile["profile_dir"],
             "found": [],
-            "missing": list(REQUIRED_COOKIES),
+            "missing": list(CORE_COOKIES),
             "cookie": None,
             "validated": None,
             "validation_detail": "",
             "error": None,
         }
         values, diagnostics = read_profile_cookies(profile)
-        result["found"] = [n for n in REQUIRED_COOKIES if n in values]
-        result["missing"] = [n for n in REQUIRED_COOKIES if n not in values]
+        result["found"] = [n for n in SESSION_COOKIES if n in values]
+        # Only the CORE can be "missing": a modern session without
+        # SID/HSID/APISID is complete, and validation decides the rest.
+        result["missing"] = [n for n in CORE_COOKIES if n not in values]
         if diagnostics:
             result["error"] = "; ".join(diagnostics)
         if not result["missing"]:

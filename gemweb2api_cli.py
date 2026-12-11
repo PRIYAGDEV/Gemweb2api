@@ -12,6 +12,10 @@ Windows first:
     python gemweb2api_cli.py doctor
     python gemweb2api_cli.py --model gemini-4-neon "hi"
     python gemweb2api_cli.py --attach photo.png "what is this?"
+    python gemweb2api_cli.py image "a red panda astronaut" --out panda.png
+    python gemweb2api_cli.py image "make it sunset" --edit photo.png
+    python gemweb2api_cli.py video "waves at dawn" --duration 8
+    python gemweb2api_cli.py plan
 
 The API key comes from the GEMWEB2API_API_KEY environment variable,
 or you are asked for it with hidden input. It is never written to
@@ -53,13 +57,15 @@ import mimetypes
 import os
 import platform
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
 __version__ = "1.0.0"
 DEFAULT_BASE_URL = "http://localhost:8081/v1"
-COMMANDS = ("chat", "models", "doctor", "skills", "skill")
+COMMANDS = ("chat", "models", "doctor", "skills", "skill",
+            "image", "video", "plan")
 
 MAX_ATTACH_BYTES = 50 * 1024 * 1024      # refuse locally past 50 MiB
 MAX_TEXT_CHARS = 200000                  # inline-text truncation point
@@ -292,6 +298,22 @@ class GatewayClient:
                     "update the server, or ask for the skill in chat."
                     % name, status=404)
             raise
+
+    def plan(self):
+        return self.request_json("GET", "/plan", timeout=30)
+
+    def generate_image(self, body, edit=False):
+        return self.request_json(
+            "POST", "/images/edits" if edit else "/images/generations",
+            body=body)
+
+    def create_video(self, body):
+        return self.request_json("POST", "/videos/generations", body=body)
+
+    def video_status(self, job_id):
+        return self.request_json(
+            "GET", "/videos/" + urllib.parse.quote(job_id, safe=""),
+            timeout=30)
 
     def diagnostics(self):
         return self.request_json("GET", "//admin/diagnostics",
@@ -551,6 +573,10 @@ def run_doctor(client=None, root=None, offline=False):
             for label, fn in (
                     ("GET /v1/skills", lambda: "%d skill(s)"
                      % len(client.list_skills())),
+                    ("GET /v1/plan", lambda: (lambda p: "best plan %s, "
+                     "%d healthy account(s)" % (p.get("best_plan") or "unknown",
+                                                p.get("accounts_healthy", 0))
+                     )(client.plan())),
                     ("GET /openapi.json", lambda: "present (%s)"
                      % (client.request_json("GET", "//openapi.json",
                                             key="api", timeout=10)
@@ -740,6 +766,164 @@ def cmd_chat(args):
 
 
 # ---------------------------------------------------------------------------
+# Image / video generation
+# ---------------------------------------------------------------------------
+
+def _image_data_url(path):
+    part, kind, _note = attachment_part(path)
+    if kind != "image":
+        raise GatewayError("%s is not an image file" % path)
+    return part["image_url"]["url"]
+
+
+def _print_fallback(data):
+    fallback = (data or {}).get("fallback")
+    if fallback:
+        print("Note: auto_fallback used %s instead of %s - %s"
+              % (fallback.get("used_model"), fallback.get("requested_model"),
+                 fallback.get("reason")), file=sys.stderr)
+    if (data or {}).get("note"):
+        print("Note: %s" % data["note"], file=sys.stderr)
+
+
+def cmd_image(args):
+    prompt = " ".join(args.prompt).strip()
+    if not prompt:
+        print("Error: give an image prompt, e.g. image \"a red panda\"",
+              file=sys.stderr)
+        return 2
+    body = {"prompt": prompt, "n": args.n}
+    if args.model:
+        body["model"] = args.model
+    if args.aspect:
+        body["aspect_ratio"] = args.aspect
+    if args.resolution:
+        body["resolution"] = args.resolution
+    if args.transparent:
+        body["transparent_background"] = True
+    if args.auto_fallback:
+        body["auto_fallback"] = True
+    edits = [_image_data_url(p) for p in (args.edit or [])]
+    if edits:
+        body["images"] = edits
+    if args.out:
+        body["response_format"] = "b64_json"
+    client = make_client(args)
+    data = client.generate_image(body, edit=bool(edits))
+    _print_fallback(data)
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+    items = data.get("data") or []
+    if args.out:
+        stem, ext = os.path.splitext(args.out)
+        for index, item in enumerate(items):
+            path = args.out if index == 0 else "%s-%d%s" % (stem, index + 1, ext)
+            if item.get("b64_json"):
+                with open(path, "wb") as fh:
+                    fh.write(base64.b64decode(item["b64_json"]))
+                print(path)
+            else:
+                print(item.get("url", ""))
+    else:
+        for item in items:
+            print(item.get("url") or "(base64 image; use --out FILE)")
+    if data.get("text"):
+        print(data["text"], file=sys.stderr)
+    return 0 if items else 1
+
+
+def _print_video_job(job):
+    _print_fallback(job)
+    print("%s  %s  %s" % (job.get("id"), job.get("status"),
+                          job.get("model")))
+    for item in job.get("data") or []:
+        print(item.get("url", ""))
+    if job.get("text"):
+        print(job["text"], file=sys.stderr)
+    error = job.get("error")
+    if error:
+        print("Error: %s" % (error.get("message") if isinstance(error, dict)
+                             else error), file=sys.stderr)
+
+
+def cmd_video(args):
+    client = make_client(args)
+    if args.status:
+        job = client.video_status(args.status)
+        if args.json:
+            print(json.dumps(job, ensure_ascii=False, indent=2))
+        else:
+            _print_video_job(job)
+        return 0 if job.get("status") != "failed" else 1
+    prompt = " ".join(args.prompt).strip()
+    if not prompt:
+        print("Error: give a video prompt, or --status vid_...",
+              file=sys.stderr)
+        return 2
+    body = {"prompt": prompt}
+    if args.model:
+        body["model"] = args.model
+    if args.duration:
+        body["duration"] = args.duration
+    if args.aspect:
+        body["aspect_ratio"] = args.aspect
+    if args.resolution:
+        body["resolution"] = args.resolution
+    if args.no_audio:
+        body["audio"] = False
+    if args.auto_fallback:
+        body["auto_fallback"] = True
+    if args.image:
+        body["images"] = [_image_data_url(p) for p in args.image]
+    job = client.create_video(body)
+    if args.no_wait:
+        if args.json:
+            print(json.dumps(job, ensure_ascii=False, indent=2))
+        else:
+            _print_video_job(job)
+            print("Poll it with: video --status %s" % job.get("id"),
+                  file=sys.stderr)
+        return 0
+    deadline = time.time() + max(10, args.wait_timeout)
+    while job.get("status") in ("queued", "running") \
+            and time.time() < deadline:
+        print("%s: %s..." % (job.get("id"), job.get("status")),
+              file=sys.stderr)
+        time.sleep(5)
+        job = client.video_status(job["id"])
+    if args.json:
+        print(json.dumps(job, ensure_ascii=False, indent=2))
+    else:
+        _print_video_job(job)
+    return 0 if job.get("status") == "succeeded" else 1
+
+
+def cmd_plan(args):
+    data = make_client(args).plan()
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+    limits = data.get("limits") or {}
+    print("Best connected plan: %s" % (data.get("best_plan_label")
+                                       or data.get("best_plan")
+                                       or "unknown"))
+    print("Accounts: %d healthy of %d  %s"
+          % (data.get("accounts_healthy", 0), data.get("accounts_total", 0),
+             data.get("plans") or {}))
+    print("Limits: up to %s images (%s), video %s (up to %ss), "
+          "Nano Banana Pro %s"
+          % (limits.get("max_images"),
+             "/".join(limits.get("image_resolutions") or []),
+             "yes" if limits.get("video") else "no",
+             limits.get("max_video_seconds"),
+             "yes" if limits.get("nano_banana_pro") else "no"))
+    if data.get("notes"):
+        print(data["notes"])
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # Argument parsing
 # ---------------------------------------------------------------------------
 
@@ -805,6 +989,44 @@ def build_parser():
     skill.add_argument("--model", default=None)
     skill.add_argument("--args-json", default=None,
                        help='extra args as JSON, e.g. \'{"url": "..."}\'')
+    image = sub.add_parser("image", parents=[common],
+                           help="generate or edit images (Nano Banana 3)")
+    image.add_argument("prompt", nargs="*", help="what to make / change")
+    image.add_argument("--model", default=None,
+                       help="nano-banana-3 (default), nano-banana-pro, imagen-4, ...")
+    image.add_argument("--n", type=int, default=1)
+    image.add_argument("--aspect", default=None, help="16:9, 4:3, 1:1, 3:4, 9:16")
+    image.add_argument("--resolution", default=None, help="1K, 2K, 4K, 8K")
+    image.add_argument("--transparent", action="store_true")
+    image.add_argument("--edit", action="append", default=[], metavar="PATH",
+                       help="input image to edit (repeatable)")
+    image.add_argument("--out", default=None, metavar="FILE",
+                       help="save the image(s) to a file instead of printing URLs")
+    image.add_argument("--auto-fallback", action="store_true",
+                       help="use the best model/limits your plan can do (reported)")
+    image.add_argument("--json", action="store_true")
+
+    video = sub.add_parser("video", parents=[common],
+                           help="generate a video (Gemini Omni) or poll a job")
+    video.add_argument("prompt", nargs="*", help="what to film")
+    video.add_argument("--model", default=None,
+                       help="gemini-omni-1.2-flash (default), veo-3.1, ...")
+    video.add_argument("--duration", type=int, default=None, help="seconds")
+    video.add_argument("--aspect", default=None)
+    video.add_argument("--resolution", default=None, help="720p, 1080p, 4K")
+    video.add_argument("--image", action="append", default=[], metavar="PATH",
+                       help="reference image (repeatable)")
+    video.add_argument("--no-audio", action="store_true")
+    video.add_argument("--status", default=None, metavar="VID_ID")
+    video.add_argument("--no-wait", action="store_true",
+                       help="print the job id and exit instead of polling")
+    video.add_argument("--wait-timeout", type=int, default=900)
+    video.add_argument("--auto-fallback", action="store_true")
+    video.add_argument("--json", action="store_true")
+
+    plan = sub.add_parser("plan", parents=[common],
+                          help="connected Google AI plans and limits")
+    plan.add_argument("--json", action="store_true")
     return parser
 
 
@@ -847,6 +1069,12 @@ def main(argv=None):
                 return 1
             print(text)
             return 0
+        if args.command == "image":
+            return cmd_image(args)
+        if args.command == "video":
+            return cmd_video(args)
+        if args.command == "plan":
+            return cmd_plan(args)
         if args.command == "doctor":
             client = None if args.offline else make_client(args)
             results, code = run_doctor(client=client, root=args.root,

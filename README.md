@@ -24,6 +24,7 @@ recommended, vouched-for floor and 3.8/3.9 are "should work, not CI-tested".
 | Area | What you get |
 |---|---|
 | API | `/v1/chat/completions` (streaming, tools, skills, attachments), `/v1/responses`, `/v1/models`, `/v1/skills`, Google-native `/v1beta/*`, OpenAPI 3.1 at `/openapi.json` |
+| Generation | Nano Banana 3 image generation/editing, Gemini Omni video jobs, per-account Google AI plan detection (Free/Plus/Pro/Ultra) with plan-aware routing and opt-in auto-fallback |
 | Web UI | Dashboard (accounts, keys, models, skills editor, request log, diagnostics, audit, config), web chat at `/chat` (installable PWA), playground at `/docs` |
 | Accounts | Extension import, automatic local cookie capture, manual, bulk; round-robin / LRU / affinity routing, failover, cooldown, keepalive, per-account concurrency + queue |
 | Skills | `delegate` (parallel subagents), `web-fetch`, research, summarize, code-review, translate, data-analysis, plus your own `SKILL.md` files; runnable from chat, API, CLI and MCP |
@@ -201,8 +202,12 @@ the small Manifest V3 extension in `extension/` can.
    (`http://localhost:8081`) and the **admin key printed at startup** (not a
    dashboard client key), optional label, click **Import**.
 
-It posts the six Gemini cookies to `POST /admin/capture-cookies`; the server
-validates them, de-duplicates by account (re-importing says "already
+It posts the Gemini session cookies your browser actually has to
+`POST /admin/capture-cookies` — only `__Secure-1PSID` and `SAPISID` are
+required, because modern Google sessions (seen live in Brave) often have no
+`SID`/`HSID`/`APISID` at all; legacy and modern (`__Secure-1PSIDTS`,
+`SIDCC`, …) cookies are included when present, and the live signed-in check
+is the judge. The server validates them, de-duplicates by account (re-importing says "already
 connected", nothing is duplicated), and only ever shows a masked preview.
 The dashboard download adapts the zipped manifest's loopback
 `host_permissions` to the port the server is actually using. If you load
@@ -232,10 +237,12 @@ extension is the reliable fallback.
 
 ### 3. Manual cookies
 
-DevTools (F12) on gemini.google.com → Application → Cookies → copy `SID`,
-`HSID`, `SSID`, `APISID`, `SAPISID`, `__Secure-1PSID`, then dashboard →
-**Accounts → Add account** with the string
-`SID=...; HSID=...; SSID=...; APISID=...; SAPISID=...; __Secure-1PSID=...`,
+DevTools (F12) on gemini.google.com → Application → Cookies → copy the two
+core cookies, `__Secure-1PSID` and `SAPISID` (plus `SID`, `HSID`, `SSID`,
+`APISID`, `SIDCC`, `__Secure-1PSIDTS` and friends **if your profile has
+them** — modern sessions often do not, and that is fine), then dashboard →
+**Accounts → Add account** with a string like
+`SSID=...; SAPISID=...; __Secure-1PSID=...; __Secure-1PSIDTS=...`,
 or a file referenced by `cookie_file` in `config.json` (plain string, or
 `{"cookie": "SID=...; ...", "sapisid": "..."}`). If your Gemini URL contains
 `/u/1/`, set that account's `auth_user` index. An `xsrf` error usually means
@@ -245,7 +252,7 @@ refreshing Gemini Web and setting `xsrf_token` from the page source
 ### 4. Bulk import
 
 Dashboard bulk-import box, one `label | cookie string` per line, or
-`POST /admin/accounts/import {"text": "Personal | SID=...; ...\nSID=...; ..."}`
+`POST /admin/accounts/import {"text": "Personal | SAPISID=...; __Secure-1PSID=...\n..."}`
 (`{"accounts": [...]}` JSON also works). Each line reports created or its
 error; cookie values are never echoed back.
 
@@ -256,9 +263,13 @@ release builder refuses to ship them.
 
 ## Models and base URLs
 
-19 models, all exposing a **1,048,576-token input context** and up to 65,536
-output tokens in `/v1/models`, each with `context_window`,
-`max_output_tokens`, `supports_image/video/files/pdf/audio` and its own
+30 models: 19 chat models exposing a **1,048,576-token input context** and
+up to 65,536 output tokens, 7 image generation models and 4 video models
+(null context — see [Image generation](#image-generation-nano-banana-3)).
+Every `/v1/models` entry carries `kind`, `display_name`, `capabilities`,
+`required_plan`, `plan_limits`, `available`/`lock_reason` for your connected
+accounts, `context_window`, `max_output_tokens`,
+`supports_image/video/files/pdf/audio` (input support) and its own
 `base_url` (`http://localhost:8081/v1` by default, or
 `<public_base_url>/v1`). The server never truncates your prompt: an estimated
 prompt over the window gets a clear 400. Effective context is still whatever
@@ -278,17 +289,20 @@ window, not a promise the web UI will swallow 1M tokens in one paste.
 | `gemini-2.5-pro`, `gemini-2.5-flash` | Legacy |
 | `gemini-auto`, `gemini-flash-lite` | Auto selection / lightweight |
 
-Aliases (`gemini-4`, `gemini-flash`, `gemini-pro`, …) resolve to registry
-models, and `@think=N` sets thinking depth (`0` deepest, `4` shallowest),
-e.g. `gemini-3.5-flash-thinking@think=0`. Unknown model names fall back to
-the default with a warning, so clients that hard-code ids still work — check
-the `model` field in the response if you care. Without an Advanced cookie,
+Aliases (`gemini-4`, `gemini-flash`, `gemini-pro`, `omni`, `veo`, …) resolve
+to registry models, and `@think=N` sets thinking depth (`0` deepest, `4`
+shallowest), e.g. `gemini-3.5-flash-thinking@think=0`. Unknown **chat** names
+fall back to the default with a warning, so clients that hard-code ids still
+work — check the `model` field in the response if you care. Generation
+endpoints are strict instead: an unknown or wrong-kind model is a clear 400
+listing what the endpoint accepts, and a generation model asked to chat is a
+400 pointing at the right endpoint. Without an Advanced cookie,
 Pro names route to the same backend Gemini Web gives anonymous/Flash users:
 the label is a UI preference, not a backend switch.
 
 Point any OpenAI-compatible tool at base URL `http://localhost:8081/v1` with
 a client key — exact field-by-field values and what is *not* implemented
-(embeddings, image generation, files/batch, billing…) are in
+(embeddings, files/batch, billing…) are in
 [examples/openai-compatible-setup.md](examples/openai-compatible-setup.md).
 
 ## API quick starts
@@ -428,6 +442,152 @@ file and logs it, rather than failing the whole chat.
 > rejects a ref, you get an upstream error or an answer that ignores the
 > file. There is no frames-extraction or PDF-text fallback.
 
+
+## Image generation (Nano Banana 3)
+
+OpenAI-style image endpoints, running through the same signed-in Gemini Web
+account as chat. The web chat at `/chat` has a **Create image** mode with the
+same models and options, and the CLI/MCP cover it too.
+
+| Model | Notes |
+|---|---|
+| `nano-banana-3` | **Default.** Google's best image model (8 Dec 2026): precision object edits, layers, transparent backgrounds, character consistency, native 1K/2K with 4K/8K upscale, up to 4 images at once free / 10 on Pro+Ultra. SynthID watermark |
+| `nano-banana-pro` | Paid tier, most control. Google AI Pro/Ultra |
+| `nano-banana-2.1`, `nano-banana-2`, `nano-banana-2-lite`, `nano-banana` | Earlier tiers; Lite is the speed tier, the original is Gemini 2.5 Flash Image |
+| `imagen-4` | Dedicated text-to-image; generation only, no edits |
+
+```powershell
+$env:GEMWEB2API_API_KEY = "YOUR_API_KEY"
+$headers = @{ Authorization = "Bearer $env:GEMWEB2API_API_KEY" }
+$body = @{
+  model = "nano-banana-3"; prompt = "a red panda astronaut, studio light"
+  n = 2; aspect_ratio = "16:9"; resolution = "2K"
+} | ConvertTo-Json
+$result = Invoke-RestMethod -Method Post -Uri http://localhost:8081/v1/images/generations `
+  -Headers $headers -ContentType "application/json" -Body $body
+$result.data.url
+```
+
+Or from the terminal, straight to a file:
+
+```powershell
+py gemweb2api_cli.py image "a red panda astronaut" --n 2 --aspect 16:9 --out panda.png
+py gemweb2api_cli.py image "make it sunset, keep the people" --edit photo.png --out sunset.png
+```
+
+`POST /v1/images/generations` takes `model`, `prompt` (required), `n`,
+`aspect_ratio` (`16:9`, `4:3`, `1:1`, `3:4`, `9:16`) or an OpenAI-style
+`size` (mapped to the nearest aspect), `resolution`, `response_format`
+(`url` default, or `b64_json`), `transparent_background`, `quality`, `style`,
+`auto_fallback`, `user`. It returns `{created, model, data: [{url}…], text}`.
+`POST /v1/images/edits` is the same plus inputs: JSON `image` / `images`
+(public URLs or data URLs), or `multipart/form-data` with `image` file parts.
+
+Honest mechanics: one upstream call per request, never silent retries that
+spend more of your quota — if Gemini returns fewer images than `n`, you get
+what actually came back plus a `note`. A text-only reply, refusal, quota hit
+or paywall is a clear error naming the likely cause, never fake media.
+`b64_json` downloads only from allowlisted Google media hosts (HTTPS, SSRF
+guard, 25 MB cap); generated URLs can be session-bound or short-lived, so if
+Google refuses the download the error says so and `url` opened promptly in
+your signed-in browser is the reliable path.
+
+## Video generation (Omni / Veo)
+
+| Model | Notes |
+|---|---|
+| `gemini-omni-1.2-flash` | **Default.** Gemini app video generation/editing, 3–10s (15s Ultra), image inputs, audio. Paid Google AI plan |
+| `veo-3.1`, `veo-3.1-fast`, `veo-3.1-lite` | 8s, native audio, 720p/1080p/4K by tier. Flow + Gemini API models — they **may not be reachable through Gemini Web cookies**, in which case you get Gemini's own refusal, clearly labelled |
+
+Video is a job, because Gemini renders asynchronously:
+
+```powershell
+$body = @{ prompt = "waves at dawn, slow drone shot"; duration = 8; aspect_ratio = "16:9" } | ConvertTo-Json
+$job = Invoke-RestMethod -Method Post -Uri http://localhost:8081/v1/videos/generations `
+  -Headers $headers -ContentType "application/json" -Body $body
+$job.id   # vid_...
+Invoke-RestMethod -Uri "http://localhost:8081/v1/videos/$($job.id)" -Headers $headers
+```
+
+```powershell
+py gemweb2api_cli.py video "waves at dawn, slow drone shot" --duration 8
+py gemweb2api_cli.py video --status vid_...
+```
+
+`POST /v1/videos/generations` (alias `POST /v1/videos`) takes `model`,
+`prompt`, `duration`, `aspect_ratio`, `resolution`, `image` / `images` /
+`reference_images`, `audio`, `auto_fallback`, and `wait: true` to block until
+the job finishes (`wait_timeout` seconds, capped). Default is `202` with a
+job you poll at `GET /v1/videos/{id}`: `queued → running → succeeded`
+(with `data: [{url}]`) or `failed` (with `error.message`/`code`). Jobs persist
+in `data/video_jobs.json` — no cookies, keys or input bytes — for
+`video_job_retention_days` (7). Any valid API key on this local gateway can
+read a job. A job interrupted by a server restart is marked failed with a
+clear message and never silently re-run, because Google may already have
+spent the generation. If Gemini accepts a clip but finishes it asynchronously
+in the web conversation with no URL in the response, the job fails as
+`upstream_pending` and tells you to look in gemini.google.com — the gateway
+does not guess at undocumented polling slots or invent URLs.
+
+> One honest note for both: generation runs inside the Gemini Web chat
+> session, so Google decides the exact sub-model behind the surface —
+> `nano-banana-2.1` is a request, not an API pin — and live generation is
+> verified by your real signed-in account, not by this repo's mocked tests.
+> The request shapes, extraction, plan routing and errors are all tested;
+> the first real image is yours to smoke-test.
+
+## Google AI plans: automatic detection, honest limits
+
+Not everyone has Pro, so each connected account gets a plan —
+`free`, `plus`, `pro`, `ultra` or `unknown` — and the gateway adapts:
+which account a request is leased to, what the chat/dashboard offer, and
+when a request is refused locally with a clear reason instead of burning an
+upstream call that is certain to paywall.
+
+| Plan | Chat | Images | Video |
+|---|---|---|---|
+| Free | Standard (Pro names still answer; Gemini Web may route them to a standard model) | Nano Banana 3, up to 4 at 1K; no Nano Banana Pro | — |
+| Plus | Higher limits | As Free here — video/Pro access on Plus may vary, so it is not promised | — (may vary; use a manual override if yours has it) |
+| Pro | Real Pro routing | Nano Banana Pro, up to 10, 2K native (4K/8K upscale where the model supports it) | Omni up to 10s |
+| Ultra | Highest | Best tiers/resolutions | Omni up to 15s, 4K Veo tier |
+| Unknown | Attempts allowed | Attempts allowed | Attempts allowed — upstream decides |
+
+**Detection is best effort and conservative.** There is no documented plan
+field in the Gemini Web bootstrap, and a free page is full of "Google AI Pro"
+upsell banners — so marketing text never classifies an account. Only
+structured evidence counts (a subscription/plan/tier key naming a tier, a
+true subscriber flag, explicit "your current plan is…" phrasing), read from
+the signed-in app page at capture/import, keepalive and Renew, parsed in
+memory and discarded. Weak, conflicting or signed-out evidence stays
+`unknown`, and unknown is never locked out. Reality then corrects the
+matrix per account: a clear upstream paywall blocks that capability for that
+account (7 days by default, cleared by Renew or a manual change), a gated
+success confirms it, and transient network errors never downgrade anyone.
+
+**Manual override always wins.** Dashboard → Accounts → Plan
+(Auto/Free/Plus/Pro/Ultra), or:
+
+```powershell
+Invoke-RestMethod -Method Patch -Uri http://localhost:8081/admin/accounts/ACCOUNT_ID/plan `
+  -Headers @{ Authorization = "Bearer YOUR_ADMIN_KEY" } -ContentType "application/json" `
+  -Body (@{ plan_override = "pro" } | ConvertTo-Json)
+```
+
+If you know an account is Pro and detection says unknown, set it once and
+forget it. Routing prefers the lowest sufficient plan (a plain image runs on
+your free account, `n=10` at 2K on Pro), preserving round-robin/LRU/affinity
+inside the tier; undetected accounts are tried only when no known-capable
+account exists (`plan_try_unknown`). Over-limit requests get `403 plan_limit`
+naming the limit and the plan needed — or send `"auto_fallback": true` to use
+the best model and limits your connected plan can do, with the substitution
+and every clamp reported in `fallback`, never silent. `GET /v1/plan` shows
+connected plans and effective limits (`py gemweb2api_cli.py plan`);
+`/v1/models` carries `kind`, `capabilities`, `required_plan`, `plan_limits`,
+`available` and `lock_reason` per model. Chat is deliberately never
+hard-gated by plan. Google can change markers and limits at any time;
+Gemini Web is always the final judge.
+
+
 ## Skills
 
 A skill is a folder under `skills/` with a `SKILL.md` (frontmatter `name:`,
@@ -481,6 +641,9 @@ py gemweb2api_cli.py models
 py gemweb2api_cli.py skills
 py gemweb2api_cli.py skill summarize "3 bullets: <text>"
 py gemweb2api_cli.py skill web-fetch --args-json '{\"url\":\"https://example.com\"}'
+py gemweb2api_cli.py image "a red panda" --out panda.png
+py gemweb2api_cli.py video "waves at dawn" --duration 8
+py gemweb2api_cli.py plan                    # connected plans + limits
 py gemweb2api_cli.py doctor                  # or doctor.bat; --offline, --json
 echo "summarise this" | py gemweb2api_cli.py # stdin works too
 ```
@@ -501,7 +664,8 @@ running, and this process holds no cookies, only the keys in its environment.
 
 Tools: `list_models`, `chat` (`prompt`/`system` or full `messages`),
 `list_skills`, `run_skill`, `delegate` (subtask strings or `{task, model?}`),
-`web_fetch`, `diagnostics` (needs `GEMWEB2API_ADMIN_KEY`; clear error without
+`web_fetch`, `generate_image`, `generate_video`, `video_status`, `plan`,
+`diagnostics` (needs `GEMWEB2API_ADMIN_KEY`; clear error without
 it). Skill failures come back as MCP tool errors, not crashes.
 
 Windows config: copy [examples/mcp-config-windows.json](examples/mcp-config-windows.json),
@@ -681,6 +845,10 @@ keys (dashboard Config / `PATCH /admin/config`, in-memory only) are marked †.
 | `update_check_enabled` † / `update_check_repo` † | `false` / `PRIYAGDEV/Gemweb2api` | Opt-in release check |
 | `request_log_retention_days` † / `log_requests` † | `14` / `true` | Log retention, stderr logging |
 | `diagnostics_timeout_sec` | `5` | Doctor network probe |
+| `image_timeout_sec` † / `video_timeout_sec` † | `300` / `900` | One upstream generation call each |
+| `video_job_retention_days` † / `generated_media_max_bytes` † | `7` / `26214400` | Finished job records; 25 MB `b64_json` download cap |
+| `plan_detection_enabled` † / `plan_try_unknown` † | `true` / `true` | Best-effort plan detection; undetected accounts may attempt gated models |
+| `plan_block_ttl_sec` † / `auto_fallback` † | `604800` / `false` | Learned paywall blocks expire after 7 days; fallback substitution is opt-in |
 
 ## Endpoints (summary)
 
@@ -696,9 +864,12 @@ without a key (their API calls still need one).
 | GET | `/v1/models`, `/v1/models/{id}` | Models (allowlist-filtered for stored keys) |
 | POST | `/v1/chat/completions`, `/v1/responses` | Chat, streaming, tools, skills, attachments |
 | GET / POST | `/v1/skills`, `/v1/skills/{name}` | List / run a skill directly |
+| POST | `/v1/images/generations`, `/v1/images/edits` | Nano Banana / Imagen generation and edits (JSON or multipart) |
+| POST / GET | `/v1/videos/generations`, `/v1/videos`, `/v1/videos/{id}` | Omni/Veo video jobs |
+| GET | `/v1/plan` | Connected Google AI plans + effective limits |
 | GET / POST | `/v1beta/models`, `/v1beta/models/{model}:generateContent`, `:streamGenerateContent` | Google-native |
 | GET | `/admin/status`, `/admin/stats`, `/admin/requests`, `/admin/diagnostics`, `/admin/metrics`, `/admin/audit`, `/admin/update-check` | Ops |
-| CRUD | `/admin/accounts[/{id}]`, `/admin/accounts/import`, `/{id}/renew`, `/{id}/reset`, `/admin/capture-cookies`, `/admin/extension.zip` | Accounts |
+| CRUD | `/admin/accounts[/{id}]`, `/admin/accounts/import`, `/{id}/renew`, `/{id}/reset`, `/{id}/plan`, `/admin/capture-cookies`, `/admin/extension.zip` | Accounts + manual plan override |
 | CRUD | `/admin/keys[/{id}]`, `/admin/admin-key` | Keys |
 | CRUD | `/admin/skills[/{name}]`, `/admin/skills/reload` | Skills + editor |
 | GET/POST/PATCH | `/admin/config`, `/admin/presets`, `/admin/settings/export`, `/admin/settings/import` | Settings |
@@ -788,6 +959,10 @@ a deterministic `Gemweb2api-<version>.zip` under one top folder, plus a
 | Pro answers look like Flash, or auth errors | Cookies expired/rotated, or the account isn't Advanced. Dashboard → Renew to check, then re-import with the extension; check `auth_user` if your Gemini URL has `/u/1/` |
 | Extension can't reach the server | Server running? URL exactly `http://localhost:8081`? Non-8081 ports need a manifest `host_permissions` edit. Signed in to Gemini in *that* profile? Firefox temporary add-on gone after restart is expected |
 | Cookie capture finds nothing | Signed in to Chrome/Edge/Brave on this machine? App-bound encryption can block decryption — use the extension |
+| "Some Gemini cookies are missing: SID, HSID, APISID" | An old extension/server. Modern Google sessions often have no SID/HSID/APISID; current builds need only `__Secure-1PSID` + `SAPISID`. Update, re-download the extension from the dashboard, and Import again |
+| 403 `plan_limit` / `capability_blocked` | The connected plan cannot do that model/options, or Gemini paywalled it recently. The message names the limit; connect the right plan, lower options, send `auto_fallback: true`, Renew to clear a learned block, or set the plan manually if detection missed it |
+| Plan shows Unknown | Normal when the page carries no structured marker. Unknown still attempts everything; set Dashboard → Accounts → Plan if you know it |
+| Video job `upstream_pending` | Gemini accepted the clip and is finishing it in the web conversation. Open gemini.google.com with that account |
 | Attachment ignored | Check the server log (upload failures continue without the file), the size/body caps, and the honest PDF/audio/video status above. Text/code inlining always works |
 | Skills don't trigger in chat | Skills inject only when the request already passes `tools`. Or call `POST /v1/skills/{name}` directly |
 | Config change vanished after restart | Dashboard/PATCH config and skill toggles are in-memory. Edit `config.json` for permanent |
@@ -811,6 +986,14 @@ a deterministic `Gemweb2api-<version>.zip` under one top folder, plus a
 - **PDF/audio/video understanding is not live-verified** (mocked boundaries
   only, no fallback extraction). Image upload may require an account.
   Upload failures degrade to "answer without the file" plus a log line.
+- **Image/video generation is best-effort web protocol.** No speculative
+  payload flags, no fabricated media: a named-model generation prompt through
+  your session, media extracted from the full response, clear errors for
+  paywall/quota/refusal/pending. Google picks the exact sub-model, Veo may
+  not be reachable through web cookies, generated URLs can be session-bound,
+  and plan detection reads undocumented markers conservatively (unknown +
+  manual override are first-class). Mocked tests cover the boundaries; your
+  signed-in account is the live test.
 - **No live browser test** of the extension click-through, dashboard, chat
   or PWA install — HTTP/HTML/JS checks and unit tests only. Windows paths,
   DPAPI capture and the `.bat` helpers are covered by CI on Windows runners

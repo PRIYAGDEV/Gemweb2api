@@ -236,6 +236,88 @@ TOOLS = [
         },
     },
     {
+        "name": "generate_image",
+        "description": "Generate or edit images through the gateway "
+                       "(Nano Banana 3 by default; nano-banana-pro, "
+                       "imagen-4 and older Nano Banana tiers too). "
+                       "Pass `images` (URLs or data URLs) to edit. "
+                       "Plan-aware: a free account gets up to 4 images "
+                       "at 1K, Google AI Pro up to 10 and Nano Banana "
+                       "Pro; over-limit requests error clearly unless "
+                       "auto_fallback is true (the substitution is "
+                       "always reported). Returns image URLs.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string"},
+                "model": {"type": "string",
+                          "description": "Image model id; nano-banana-3 "
+                                         "if omitted"},
+                "n": {"type": "integer", "default": 1},
+                "aspect_ratio": {"type": "string",
+                                 "enum": ["16:9", "4:3", "1:1", "3:4", "9:16"]},
+                "resolution": {"type": "string",
+                               "description": "1K, 2K, 4K or 8K by model/plan"},
+                "transparent_background": {"type": "boolean"},
+                "images": {"type": "array", "items": {"type": "string"},
+                           "description": "Input image URLs/data URLs to edit"},
+                "auto_fallback": {"type": "boolean", "default": False},
+            },
+            "required": ["prompt"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "generate_video",
+        "description": "Start a video generation job (Gemini Omni "
+                       "1.2 Flash by default, paid Google AI plan; "
+                       "Veo 3.1 tiers may not be reachable through "
+                       "Gemini Web cookies). Returns a job id to poll "
+                       "with video_status, or set wait=true to block "
+                       "until it finishes. Video can take minutes.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string"},
+                "model": {"type": "string"},
+                "duration": {"type": "integer",
+                             "description": "Seconds (Omni 3-10, 15 Ultra; Veo 8)"},
+                "aspect_ratio": {"type": "string"},
+                "resolution": {"type": "string",
+                               "description": "720p, 1080p or 4K"},
+                "images": {"type": "array", "items": {"type": "string"},
+                           "description": "Reference image URLs/data URLs"},
+                "audio": {"type": "boolean", "default": True},
+                "wait": {"type": "boolean", "default": False},
+                "wait_timeout": {"type": "integer"},
+                "auto_fallback": {"type": "boolean", "default": False},
+            },
+            "required": ["prompt"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "video_status",
+        "description": "Poll one video job by id (queued / running / "
+                       "succeeded with URLs / failed with the reason).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"id": {"type": "string",
+                                  "description": "Job id, e.g. vid_..."}},
+            "required": ["id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "plan",
+        "description": "Connected Google AI plans and effective limits "
+                       "(GET /v1/plan): best plan, counts, max images, "
+                       "video seconds. Check this before promising a "
+                       "user Nano Banana Pro or a 15-second clip.",
+        "inputSchema": {"type": "object", "properties": {},
+                        "additionalProperties": False},
+    },
+    {
         "name": "diagnostics",
         "description": "Gateway diagnostics (GET /admin/diagnostics). "
                        "Needs GEMWEB2API_ADMIN_KEY in this server's "
@@ -394,6 +476,39 @@ def call_tool(gateway, name, args):
             raise ValueError("web_fetch needs a public http(s) `url`.")
         return _text_of(_run_skill(gateway, "web-fetch", input_text=url,
                                    args={"url": url}))
+
+    if name in ("generate_image", "generate_video"):
+        if not args.get("prompt"):
+            raise ValueError("%s needs `prompt`." % name)
+        body = {k: v for k, v in args.items() if v is not None}
+        if name == "generate_image":
+            path = "/images/edits" if body.get("images") \
+                else "/images/generations"
+        else:
+            path = "/videos/generations"
+        try:
+            data = gateway.request("POST", path, body=body)
+        except GatewayError as exc:
+            if exc.status == 404:
+                raise GatewayError(
+                    "This gateway build has no %s yet (404). Update the "
+                    "server; chat still works." % path, status=404)
+            raise
+        return json.dumps(data, ensure_ascii=False, indent=2)
+
+    if name == "video_status":
+        job_id = args.get("id")
+        if not job_id:
+            raise ValueError("video_status needs `id` (vid_...).")
+        return json.dumps(
+            gateway.request("GET", "/videos/"
+                            + urllib.parse.quote(str(job_id), safe=""),
+                            timeout=30),
+            ensure_ascii=False, indent=2)
+
+    if name == "plan":
+        return json.dumps(gateway.request("GET", "/plan", timeout=30),
+                          ensure_ascii=False, indent=2)
 
     if name == "diagnostics":
         if not gateway.admin_key:

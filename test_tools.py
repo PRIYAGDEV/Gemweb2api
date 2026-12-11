@@ -89,6 +89,28 @@ class MockGateway(BaseHTTPRequestHandler):
                 {"name": "delegate", "description": "Parallel subagents"},
                 {"name": "summarize", "description": "Summarize text"},
                 {"name": "web-fetch", "description": "Fetch a URL"}]})
+        if self.path == "/v1/plan":
+            if not self._authed():
+                return
+            return self._json({
+                "best_plan": "pro", "best_plan_label": "Google AI Pro",
+                "plans": {"free": 1, "plus": 0, "pro": 1, "ultra": 0,
+                          "unknown": 0},
+                "accounts_total": 2, "accounts_healthy": 2,
+                "limits": {"max_images": 10, "max_video_seconds": 10,
+                           "image_resolutions": ["1K", "2K"],
+                           "video": True, "nano_banana_pro": True,
+                           "pro_chat": True},
+                "notes": "test plan"})
+        if self.path.startswith("/v1/videos/"):
+            if not self._authed():
+                return
+            return self._json({
+                "id": self.path.rsplit("/", 1)[-1], "object": "video.job",
+                "status": "succeeded", "model": "gemini-omni-1.2-flash",
+                "prompt": "waves", "created_at": 1, "updated_at": 2,
+                "data": [{"url": "https://example.invalid/video.mp4"}],
+                "text": "", "error": None})
         if self.path == "/admin/diagnostics":
             if self.headers.get("Authorization") != "Bearer " + ADMIN_KEY:
                 return self._error(401, "Unauthorized: invalid admin key")
@@ -119,6 +141,39 @@ class MockGateway(BaseHTTPRequestHandler):
                                          "content": "echo: " + text}}],
                 "usage": {"prompt_tokens": 3, "completion_tokens": 4,
                           "total_tokens": 7}})
+        if self.path in ("/v1/images/generations", "/v1/images/edits"):
+            if not self._authed():
+                return
+            if body.get("response_format") == "b64_json":
+                import base64 as _b64
+                data = [{"b64_json": _b64.b64encode(
+                    b"\x89PNG\r\n\x1a\nmock").decode()}]
+            else:
+                data = [{"url": "https://example.invalid/img-%d.png" % i}
+                        for i in range(body.get("n") or 1)]
+            result = {"created": 1,
+                      "model": body.get("model") or "nano-banana-3",
+                      "data": data, "text": "made it"}
+            if body.get("auto_fallback"):
+                result["fallback"] = {
+                    "requested_model": "nano-banana-pro",
+                    "used_model": "nano-banana-3",
+                    "reason": "n clamped 10 -> 4 (Free limit)",
+                    "clamped": {"n": {"requested": 10, "used": 4}}}
+            return self._json(result)
+        if self.path in ("/v1/videos/generations", "/v1/videos"):
+            if not self._authed():
+                return
+            return self._json({
+                "id": "vid_test123", "object": "video.job",
+                "status": "succeeded" if body.get("wait") else "queued",
+                "model": body.get("model") or "gemini-omni-1.2-flash",
+                "prompt": body.get("prompt", ""), "created_at": 1,
+                "updated_at": 1,
+                "data": [{"url": "https://example.invalid/video.mp4"}]
+                        if body.get("wait") else [],
+                "text": "", "error": None},
+                200 if body.get("wait") else 202)
         if self.path.startswith("/v1/skills/"):
             if not self._authed():
                 return
@@ -526,7 +581,8 @@ class TestMcpProtocol(GatewayTestCase):
         self.assertEqual(
             [t["name"] for t in tools],
             ["list_models", "chat", "list_skills", "run_skill",
-             "delegate", "web_fetch", "diagnostics"])
+             "delegate", "web_fetch", "generate_image",
+             "generate_video", "video_status", "plan", "diagnostics"])
         for tool in tools:
             self.assertEqual(tool["inputSchema"]["type"], "object")
             self.assertTrue(tool["description"])
@@ -863,6 +919,100 @@ class TestExamplesAgainstMock(GatewayTestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("gemini-4-neon", proc.stdout)
         self.assertIn("Hello wörld", proc.stdout)
+
+
+class TestMediaClients(GatewayTestCase):
+    def run_cli(self, args):
+        return subprocess.run(
+            [sys.executable, os.path.join(HERE, "gemweb2api_cli.py")] + args,
+            capture_output=True, text=True, encoding="utf-8",
+            env=self.env(), timeout=30)
+
+    def test_cli_image_urls_and_file(self):
+        proc = self.run_cli(["image", "a", "red", "panda", "--n", "2",
+                             "--aspect", "16:9"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("img-0.png", proc.stdout)
+        self.assertIn("img-1.png", proc.stdout)
+        body = MockGateway.requests[-1][2]
+        self.assertEqual(body["aspect_ratio"], "16:9")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "panda.png")
+            proc = self.run_cli(["image", "panda", "--out", out])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            with open(out, "rb") as fh:
+                self.assertTrue(fh.read().startswith(b"\x89PNG"))
+
+    def test_cli_image_edit_and_fallback_note(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "in.png")
+            with open(src, "wb") as fh:
+                fh.write(b"\x89PNG\r\n\x1a\ninput")
+            proc = self.run_cli(["image", "make", "it", "sunset",
+                                 "--edit", src, "--auto-fallback"])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(MockGateway.requests[-1][1], "/v1/images/edits")
+            self.assertTrue(MockGateway.requests[-1][2]["images"][0]
+                            .startswith("data:image/png;base64,"))
+            self.assertIn("auto_fallback", proc.stderr)
+
+    def test_cli_video_and_plan(self):
+        proc = self.run_cli(["video", "waves", "at", "dawn", "--no-wait",
+                             "--duration", "8"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("vid_test123", proc.stdout)
+        proc = self.run_cli(["video", "--status", "vid_test123"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("video.mp4", proc.stdout)
+        proc = self.run_cli(["plan"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Google AI Pro", proc.stdout)
+        self.assertIn("10 images", proc.stdout)
+
+    def test_mcp_media_tools(self):
+        gw = self.gateway()
+        image = json.loads(mcp.call_tool(
+            gw, "generate_image", {"prompt": "panda", "n": 2}))
+        self.assertEqual(image["model"], "nano-banana-3")
+        self.assertEqual(len(image["data"]), 2)
+        edit = json.loads(mcp.call_tool(
+            gw, "generate_image",
+            {"prompt": "sunset", "images": ["https://example.invalid/a.png"]}))
+        self.assertEqual(MockGateway.requests[-1][1], "/v1/images/edits")
+        job = json.loads(mcp.call_tool(
+            gw, "generate_video", {"prompt": "waves", "duration": 8}))
+        self.assertEqual(job["status"], "queued")
+        done = json.loads(mcp.call_tool(
+            gw, "video_status", {"id": job["id"]}))
+        self.assertEqual(done["status"], "succeeded")
+        plan = json.loads(mcp.call_tool(gw, "plan", {}))
+        self.assertEqual(plan["best_plan"], "pro")
+        with self.assertRaises(ValueError):
+            mcp.call_tool(gw, "generate_image", {})
+
+
+class TestExtensionPopup(unittest.TestCase):
+    """The Brave bug: modern sessions have no SID/HSID/APISID."""
+
+    def test_popup_core_cookies_and_admin_key_first(self):
+        text = read("extension", "popup.js")
+        self.assertIn('const CORE_COOKIES = ["__Secure-1PSID", "SAPISID"]',
+                      text)
+        self.assertNotIn("REQUIRED_COOKIES", text)
+        for modern in ("__Secure-1PSIDTS", "__Secure-1PSIDCC",
+                       "__Secure-1PAPISID", "__Secure-3PSID",
+                       "__Secure-3PSIDTS", "__Secure-3PSIDCC",
+                       "__Secure-3PAPISID", "SIDCC",
+                       "__Host-1PLSID", "__Host-3PLSID"):
+            self.assertIn(modern, text)
+        # Admin key is validated before cookies are even read.
+        flow = text[text.index('connectBtn.addEventListener'):]
+        self.assertLess(flow.index("if (!adminKey)"),
+                        flow.index("readGeminiCookies()"))
+        self.assertLess(flow.index("parsedBase"),
+                        flow.index("readGeminiCookies()"))
+        self.assertIn("Modern Google session detected", text)
+        self.assertIn("https://gemini.google.com/", text)
 
 
 class TestNoSecrets(unittest.TestCase):

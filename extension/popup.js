@@ -1,6 +1,6 @@
 /* Gemini Web2API — Connect Account (popup logic)
  *
- * Reads the six Gemini session cookies from this browser and POSTs them
+ * Reads the Gemini session cookies from this browser and POSTs them
  * to the user's own local gemini-web2api server. Full cookie values are
  * never displayed, logged, or stored by this extension — only masked
  * previews returned by the server are shown.
@@ -32,7 +32,24 @@ function storageSet(area, items) {
   return new Promise((resolve) => ext.storage[area].set(items, resolve));
 }
 
-const REQUIRED_COOKIES = ["SID", "HSID", "SSID", "APISID", "SAPISID", "__Secure-1PSID"];
+/* Only TWO cookies are required. Modern Google sessions (seen live in
+ * Brave, Dec 2026: a signed-in Pro account with SSID + SAPISID +
+ * __Secure-1PSID and no SID/HSID/APISID at all) must connect — the old
+ * six-cookie checklist rejected exactly that account. Legacy cookies
+ * are included when present, the modern __Secure-/SIDCC session stack
+ * is collected too, and the server's live signed-in check against
+ * gemini.google.com is the judge. NID and other preference/advertising
+ * cookies are deliberately never read. Keep these lists in step with
+ * capture_cookies.py (CORE_COOKIES / SESSION_COOKIES). */
+const CORE_COOKIES = ["__Secure-1PSID", "SAPISID"];
+const LEGACY_COOKIES = ["SID", "HSID", "SSID", "APISID"];
+const SESSION_COOKIES = [
+  "SID", "HSID", "SSID", "APISID", "SAPISID", "SIDCC",
+  "__Secure-1PSID", "__Secure-1PSIDTS", "__Secure-1PSIDCC",
+  "__Secure-1PAPISID", "__Secure-3PSID", "__Secure-3PSIDTS",
+  "__Secure-3PSIDCC", "__Secure-3PAPISID",
+  "__Host-1PLSID", "__Host-3PLSID",
+];
 const DEFAULT_SERVER = "http://localhost:8081";
 const DEFAULT_LABEL = (typeof browser !== "undefined" && browser.cookies)
   ? "Firefox extension"
@@ -93,30 +110,90 @@ openDashBtn.addEventListener("click", () => {
   ext.tabs.create({ url: base + "/dashboard" });
 });
 
-/** Collect Gemini cookies from .google.com, falling back to gemini.google.com. */
+/* Collect the Gemini session cookies this browser actually has.
+ * Three queries, because one domain filter misses things: the cookies
+ * that would be sent to gemini.google.com itself (the truest view),
+ * everything under google.com (the .google.com __Secure- stack and
+ * host-only google.com cookies), and gemini.google.com again for
+ * browsers whose domain matching is picky. When a name exists on
+ * several hosts the .google.com session cookie wins (it is the one
+ * Gemini sees); __Host- cookies are host-only, so their own host wins
+ * for them and dotted parents never count. */
+function cookieRank(c) {
+  const domain = c.domain || "";
+  if (c.name.startsWith("__Host-")) return domain.startsWith(".") ? 99 : 0;
+  if (domain === ".google.com") return 0;
+  if (domain === "gemini.google.com" || domain === ".gemini.google.com") return 1;
+  if (domain === "google.com") return 2;
+  if (domain === "accounts.google.com") return 99;
+  return 5;
+}
+
 async function readGeminiCookies() {
-  const found = new Map();
-  for (const domain of [".google.com", "gemini.google.com"]) {
-    const cookies = await ext.cookies.getAll({ domain });
-    for (const c of cookies) {
-      if (REQUIRED_COOKIES.includes(c.name) && !found.has(c.name)) {
-        found.set(c.name, c.value);
+  const best = new Map(); // name -> {rank, value}
+  const queries = [
+    { url: "https://gemini.google.com/" },
+    { domain: "google.com" },
+    { domain: "gemini.google.com" },
+  ];
+  for (const query of queries) {
+    let cookies = [];
+    try { cookies = await ext.cookies.getAll(query); } catch (e) { continue; }
+    for (const c of cookies || []) {
+      if (!SESSION_COOKIES.includes(c.name) || !c.value) continue;
+      const rank = cookieRank(c);
+      if (rank >= 99) continue;
+      if (!best.has(c.name) || rank < best.get(c.name).rank) {
+        best.set(c.name, { rank, value: c.value });
       }
     }
   }
+  const found = new Map();
+  for (const [name, entry] of best) found.set(name, entry.value);
   return found;
 }
 
 connectBtn.addEventListener("click", async () => {
   connectBtn.disabled = true;
   openDashBtn.style.display = "none";
-  showStatus("info", "Reading your Gemini cookies…");
 
   try {
-    const cookies = await readGeminiCookies();
-    const missing = REQUIRED_COOKIES.filter((name) => !cookies.has(name));
+    /* Order matters: admin key FIRST, then the gateway address, then
+     * cookies. An empty admin key used to hide behind a cookie error,
+     * which sent people debugging the wrong thing. */
+    const adminKey = adminKeyInput.value.trim();
+    if (!adminKey) {
+      showStatus(
+        "err",
+        "Enter your admin key first — it is printed in the server " +
+          "window at startup (a dashboard client API key will not work)."
+      );
+      adminKeyInput.focus();
+      return;
+    }
+    const base = normaliseServer(serverInput.value);
+    let parsedBase = null;
+    try { parsedBase = new URL(base); } catch (e) { /* handled below */ }
+    if (!parsedBase || !/^https?:$/.test(parsedBase.protocol)) {
+      showStatus(
+        "err",
+        "That gateway address does not look like a URL: <code>" + esc(base) +
+          "</code>.<br>It should be your local server, e.g. " +
+          "<code>http://localhost:8081</code>."
+      );
+      serverInput.focus();
+      return;
+    }
+    const label = labelInput.value.trim() || DEFAULT_LABEL;
+    storageSet("sync", { serverUrl: base });
+    storageSet("local", { adminKey });
 
-    if (missing.length === REQUIRED_COOKIES.length) {
+    showStatus("info", "Reading your Gemini cookies…");
+    const cookies = await readGeminiCookies();
+    const missing = CORE_COOKIES.filter((name) => !cookies.has(name));
+    const foundNames = SESSION_COOKIES.filter((name) => cookies.has(name));
+
+    if (cookies.size === 0) {
       showStatus(
         "err",
         "You don't look signed in to Gemini in this browser.<br>" +
@@ -128,32 +205,21 @@ connectBtn.addEventListener("click", async () => {
     if (missing.length > 0) {
       showStatus(
         "err",
-        "Some Gemini cookies are missing: <code>" +
-          esc(missing.join(", ")) +
-          "</code>.<br>Try signing out and back in at gemini.google.com, " +
-          "then try again."
+        "Core Gemini cookies are missing: <code>" + esc(missing.join(", ")) +
+          "</code> (found: <code>" + esc(foundNames.join(", ") || "none") +
+          "</code>).<br>Only <code>__Secure-1PSID</code> and <code>SAPISID</code> " +
+          "are required. Open gemini.google.com, sign in (or sign out and " +
+          "back in), then try Import again."
       );
       return;
     }
 
-    const cookieString = REQUIRED_COOKIES.map(
-      (name) => name + "=" + cookies.get(name)
-    ).join("; ");
-
-    const base = normaliseServer(serverInput.value);
-    const adminKey = adminKeyInput.value.trim();
-    const label = labelInput.value.trim() || DEFAULT_LABEL;
-    storageSet("sync", { serverUrl: base });
-    storageSet("local", { adminKey });
-
-    if (!adminKey) {
-      showStatus(
-        "err",
-        "Enter your admin key first — it is printed in the server " +
-          "window at startup (a dashboard client API key will not work)."
-      );
-      return;
-    }
+    /* Modern sessions often have no SID/HSID/APISID. That is fine —
+     * say so, and let the server's live check decide. */
+    const modernSession = ["SID", "HSID", "APISID"].some((name) => !cookies.has(name));
+    const cookieString = foundNames
+      .map((name) => name + "=" + cookies.get(name))
+      .join("; ");
 
     showStatus("info", "Sending account to your local server…");
     let resp;
@@ -229,6 +295,10 @@ connectBtn.addEventListener("click", async () => {
       "ok",
       (data && data.already_exists ? "Already connected (nothing duplicated): <strong>" : "Account connected: <strong>") + esc(savedLabel) + "</strong>" +
         (masked ? "<br><code>" + esc(masked) + "</code>" : "") +
+        (modernSession
+          ? "<br>Modern Google session detected (no old SID/HSID/APISID " +
+            "cookies — that is normal now)."
+          : "") +
         "<br>It's now available in the server's account list."
     );
     openDashBtn.style.display = "block";

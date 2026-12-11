@@ -55,7 +55,7 @@ Things that trip people up:
 - `GET /docs` (playground), `GET /openapi.json` and `/v1/openapi.json`
 
 Not implemented, so do not go looking: embeddings, audio transcription
-endpoints, image generation endpoints, fine-tuning, files/batch APIs, and
+endpoints, fine-tuning, files/batch APIs, and
 OpenAI's billing/usage endpoints. A tool that *requires* one of those to
 start will not work against this gateway. Token counts in responses are
 estimates, because the Gemini web UI does not report exact usage — treat

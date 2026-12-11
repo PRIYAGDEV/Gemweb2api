@@ -2,84 +2,224 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Gemini Web2API — Connect Account</title>
+<title>Gemweb2api — Connect account</title>
 <style>
-  * { box-sizing: border-box; }
-  body {
-    width: 340px;
-    margin: 0;
-    padding: 16px;
-    font-family: -apple-system, "Segoe UI", Roboto, sans-serif;
-    font-size: 14px;
-    color: #202124;
-    background: #fff;
+  /* Gemweb2api design system, popup edition. Dark glass by default,
+     following the browser/OS into light via prefers-color-scheme.
+     No inline script (extension CSP) — all logic stays in popup.js,
+     which owns #connectBtn / #openDashBtn / #status / the three fields
+     and sets #status.className to exactly "ok", "err" or "info". */
+  :root{
+    --bg:#07090f;--bg2:#0b0e17;--panel:rgba(255,255,255,.035);--panel-solid:#10141f;
+    --panel2:rgba(255,255,255,.06);--border:rgba(255,255,255,.09);--border-strong:rgba(255,255,255,.16);
+    --text:#eef1f8;--muted:#9aa5bb;--faint:#68738c;--accent:#5b8cff;--violet:#9b72f2;
+    --teal:#2dd4bf;--green:#34d399;--red:#fb7185;--amber:#fbbf24;
+    --grad:linear-gradient(135deg,#4f8cff,#9b72f2 55%,#2dd4bf);
+    --shadow-sm:0 6px 24px rgba(0,0,0,.30);--r:16px;--r-sm:11px;
+    --glow-a:rgba(79,140,255,.20);--glow-b:rgba(155,114,242,.16);--glow-c:rgba(45,212,191,.09);
+    --ease:cubic-bezier(.2,.7,.3,1);
   }
-  h1 { font-size: 16px; margin: 0 0 4px; }
-  p.sub { color: #5f6368; margin: 0 0 14px; line-height: 1.4; }
-  button {
-    width: 100%;
-    padding: 11px 14px;
-    border: none;
-    border-radius: 8px;
-    font-size: 15px;
-    font-weight: 600;
-    cursor: pointer;
+  @media (prefers-color-scheme: light){
+    :root{
+      --bg:#f4f6fb;--bg2:#ffffff;--panel:rgba(255,255,255,.75);--panel-solid:#ffffff;
+      --panel2:rgba(15,23,42,.05);--border:rgba(15,23,42,.10);--border-strong:rgba(15,23,42,.18);
+      --text:#101627;--muted:#55617a;--faint:#8590a8;--accent:#3b6fe0;--violet:#7c4dff;
+      --teal:#0d9488;--green:#059669;--red:#e11d48;--amber:#b45309;
+      --shadow-sm:0 6px 24px rgba(30,41,82,.09);
+      --glow-a:rgba(79,140,255,.13);--glow-b:rgba(155,114,242,.11);--glow-c:rgba(45,212,191,.07);
+    }
   }
-  button:disabled { opacity: 0.55; cursor: default; }
-  #connectBtn { background: #1a73e8; color: #fff; margin-bottom: 10px; }
-  #connectBtn:hover:not(:disabled) { background: #1765cc; }
-  #openDashBtn { background: #e8f0fe; color: #1a73e8; display: none; }
-  #status {
-    display: none;
-    margin: 10px 0;
-    padding: 10px 12px;
-    border-radius: 8px;
-    line-height: 1.45;
-    word-break: break-word;
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{
+    width:368px;position:relative;overflow-x:hidden;
+    background:var(--bg);color:var(--text);
+    font:400 14px/1.55 "Segoe UI Variable Text","Segoe UI",-apple-system,BlinkMacSystemFont,Roboto,"Helvetica Neue",Arial,sans-serif;
+    -webkit-font-smoothing:antialiased;
   }
-  #status.ok { display: block; background: #e6f4ea; color: #137333; }
-  #status.err { display: block; background: #fce8e6; color: #a50e0e; }
-  #status.info { display: block; background: #e8f0fe; color: #174ea6; }
-  #status code { font-size: 12px; }
-  label { display: block; font-size: 12px; color: #5f6368; margin: 12px 0 4px; }
-  input {
-    width: 100%;
-    padding: 8px 10px;
-    border: 1px solid #dadce0;
-    border-radius: 8px;
-    font-size: 13px;
-    font-family: inherit;
+  body::before{
+    content:"";position:fixed;inset:0;pointer-events:none;
+    background:
+      radial-gradient(320px 210px at 0% -6%,var(--glow-a),transparent 65%),
+      radial-gradient(300px 200px at 104% 0%,var(--glow-b),transparent 65%),
+      radial-gradient(340px 240px at 50% 112%,var(--glow-c),transparent 65%);
   }
-  .hint { font-size: 12px; color: #5f6368; margin-top: 10px; line-height: 1.4; }
-  .hint a { color: #1a73e8; }
+  ::selection{background:rgba(155,114,242,.35)}
+  .wrap{position:relative;padding:20px 20px 17px;animation:rise 200ms var(--ease)}
+  @keyframes rise{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}
+  a{color:var(--accent);text-decoration:none;font-weight:600}
+  a:hover{text-decoration:underline;text-underline-offset:3px}
+  :focus-visible{outline:none;box-shadow:0 0 0 3px rgba(91,140,255,.35)}
+  code{font-family:"Cascadia Code","Cascadia Mono",ui-monospace,Consolas,"SF Mono",Menlo,monospace;font-size:11.5px}
+
+  /* header */
+  .brand{display:flex;align-items:center;gap:11px}
+  .logo-tile{
+    width:40px;height:40px;flex:0 0 40px;display:grid;place-items:center;border-radius:13px;
+    background:var(--panel2);border:1px solid var(--border-strong);box-shadow:var(--shadow-sm);
+  }
+  .logo-tile svg{width:22px;height:22px;display:block}
+  .wordmark{font-size:16.5px;font-weight:720;letter-spacing:-.02em;line-height:1.1}
+  .wordmark .g{background:var(--grad);-webkit-background-clip:text;background-clip:text;color:transparent}
+  .tagline{display:block;font-size:11px;color:var(--faint);margin-top:2px}
+  .local-pill{
+    margin-left:auto;display:inline-flex;align-items:center;gap:6px;flex:0 0 auto;
+    font-size:11px;font-weight:650;color:var(--teal);
+    background:rgba(45,212,191,.12);border:1px solid rgba(45,212,191,.30);
+    border-radius:999px;padding:4px 10px;
+  }
+  .local-pill i{width:6.5px;height:6.5px;border-radius:99px;background:var(--teal);display:block}
+
+  h1{font-size:19px;font-weight:720;letter-spacing:-.02em;margin:18px 0 6px}
+  p.sub{color:var(--muted);font-size:13px;line-height:1.62;margin-bottom:18px}
+
+  /* fields */
+  .card{
+    background:var(--panel);border:1px solid var(--border);border-radius:var(--r);
+    padding:16px 16px 17px;box-shadow:var(--shadow-sm);margin-bottom:14px;
+  }
+  label{
+    display:flex;align-items:baseline;gap:7px;
+    font-size:11px;letter-spacing:.09em;text-transform:uppercase;font-weight:650;
+    color:var(--faint);margin:14px 0 7px;
+  }
+  label:first-child{margin-top:0}
+  label .opt{letter-spacing:0;text-transform:none;font-size:11.5px;font-weight:500;color:var(--faint)}
+  input{
+    width:100%;background:var(--bg2);border:1px solid var(--border);color:var(--text);
+    border-radius:var(--r-sm);padding:10px 12px;font-size:13.5px;font-family:inherit;
+    transition:border-color 170ms var(--ease),box-shadow 170ms var(--ease);
+  }
+  input::placeholder{color:var(--faint);font-size:12.8px}
+  input:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px rgba(91,140,255,.22)}
+  #serverUrl{font-family:"Cascadia Code","Cascadia Mono",ui-monospace,Consolas,monospace;font-size:13px}
+  .field-hint{font-size:11.8px;color:var(--faint);line-height:1.5;margin-top:6px}
+
+  /* actions — IDs and display behaviour are popup.js's, untouched */
+  button{font:inherit;cursor:pointer;width:100%}
+  #connectBtn{
+    display:flex;align-items:center;justify-content:center;gap:9px;
+    background:var(--grad);color:#fff;border:none;border-radius:12px;
+    padding:12px 16px;font-size:14.5px;font-weight:650;letter-spacing:-.01em;
+    box-shadow:0 10px 24px rgba(91,108,255,.32);
+    transition:filter 170ms var(--ease),transform 170ms var(--ease),opacity 170ms var(--ease);
+  }
+  #connectBtn svg{width:16px;height:16px;flex:0 0 16px}
+  #connectBtn:hover:not(:disabled){filter:brightness(1.09)}
+  #connectBtn:active:not(:disabled){transform:scale(.98)}
+  #connectBtn:disabled{opacity:.55;cursor:default;box-shadow:none}
+  #openDashBtn{
+    display:none; /* popup.js reveals it with style.display = "block" on success */
+    margin-top:10px;padding:11px 16px;border-radius:12px;
+    background:var(--panel2);border:1px solid var(--border);color:var(--text);
+    font-size:13.5px;font-weight:600;text-align:center;
+    transition:border-color 170ms var(--ease),background 170ms var(--ease);
+  }
+  #openDashBtn:hover{border-color:var(--border-strong)}
+
+  /* status — popup.js replaces className wholesale ("ok" | "err" | "info" | ""),
+     so every visual lives on #status and those three classes alone */
+  #status{
+    display:none;margin-top:12px;padding:12px 14px 12px 38px;position:relative;
+    border-radius:12px;border:1px solid var(--border);
+    font-size:12.8px;line-height:1.6;word-break:break-word;
+  }
+  #status::before{
+    content:"";position:absolute;left:13px;top:13px;width:16px;height:16px;
+    background:currentColor;
+    -webkit-mask-position:center;mask-position:center;
+    -webkit-mask-size:contain;mask-size:contain;
+    -webkit-mask-repeat:no-repeat;mask-repeat:no-repeat;
+  }
+  #status.ok{
+    display:block;color:var(--text);
+    background:rgba(52,211,153,.10);border-color:rgba(52,211,153,.32);
+  }
+  #status.ok::before{
+    color:var(--green);
+    -webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='10'/%3E%3Cpath d='m8.5 12.2 2.4 2.4 4.6-5'/%3E%3C/svg%3E");
+    mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='10'/%3E%3Cpath d='m8.5 12.2 2.4 2.4 4.6-5'/%3E%3C/svg%3E");
+  }
+  #status.err{
+    display:block;color:var(--text);
+    background:rgba(251,113,133,.10);border-color:rgba(251,113,133,.34);
+  }
+  #status.err::before{
+    color:var(--red);
+    -webkit-mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 3 2.5 20h19z'/%3E%3Cpath d='M12 10v4M12 17.2v.3'/%3E%3C/svg%3E");
+    mask-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 3 2.5 20h19z'/%3E%3Cpath d='M12 10v4M12 17.2v.3'/%3E%3C/svg%3E");
+  }
+  #status.info{
+    display:block;color:var(--muted);
+    background:rgba(155,114,242,.10);border-color:rgba(155,114,242,.32);
+  }
+  #status.info::before{
+    color:var(--violet);background:transparent;border-radius:99px;
+    width:13px;height:13px;left:14px;top:15px;
+    border:2px solid rgba(155,114,242,.30);border-top-color:var(--violet);
+    -webkit-mask-image:none;mask-image:none;animation:spin .7s linear infinite;
+  }
+  @keyframes spin{to{transform:rotate(360deg)}}
+  #status strong{font-weight:700}
+  #status code{
+    background:var(--panel2);border:1px solid var(--border);border-radius:6px;
+    padding:1px 6px;color:var(--text);overflow-wrap:anywhere;
+  }
+
+  .hint{
+    display:flex;gap:9px;margin-top:15px;padding-top:14px;border-top:1px solid var(--border);
+    font-size:11.8px;color:var(--faint);line-height:1.62;
+  }
+  .hint svg{width:14.5px;height:14.5px;flex:0 0 14.5px;margin-top:2px;color:var(--faint)}
+  .hint code{color:var(--muted);background:var(--panel2);border:1px solid var(--border);border-radius:5px;padding:0 5px}
+  @media (prefers-reduced-motion: reduce){
+    *,*::before,*::after{transition:none!important;animation:none!important}
+  }
 </style>
 </head>
 <body>
-  <h1>Connect Gemini account</h1>
-  <p class="sub">Reads your signed-in Gemini cookies from this browser and
-  sends them to your local gemini-web2api server — nothing leaves your
-  machine except to your own server.</p>
+  <div class="wrap">
+    <header class="brand">
+      <span class="logo-tile"><svg viewBox="0 0 24 24" aria-hidden="true"><defs><linearGradient id="gwGrad" x1="0" y1="0" x2="24" y2="24" gradientUnits="userSpaceOnUse"><stop stop-color="#4f8cff"/><stop offset=".55" stop-color="#9b72f2"/><stop offset="1" stop-color="#2dd4bf"/></linearGradient></defs><path fill="url(#gwGrad)" d="M12 2c.7 5.8 4.2 9.3 10 10-5.8.7-9.3 4.2-10 10-.7-5.8-4.2-9.3-10-10C7.8 11.3 11.3 7.8 12 2z"/></svg></span>
+      <span><span class="wordmark">Gemweb<span class="g">2api</span></span><span class="tagline">Gemini Web, as an API</span></span>
+      <span class="local-pill"><i></i>Local only</span>
+    </header>
 
-  <button id="connectBtn">Import</button>
-  <div id="status" role="status"></div>
-  <button id="openDashBtn">Open dashboard</button>
+    <h1>Connect Gemini account</h1>
+    <p class="sub">Reads your signed-in Gemini cookies from this browser and
+    sends them to your local Gemweb2api server — nothing leaves your
+    machine except to your own server.</p>
 
-  <label for="serverUrl">Gateway URL</label>
-  <input id="serverUrl" type="text" spellcheck="false"
-         placeholder="http://localhost:8081">
+    <div class="card">
+      <label for="serverUrl">Gateway URL</label>
+      <input id="serverUrl" type="text" spellcheck="false"
+             placeholder="http://localhost:8081">
 
-  <label for="adminKey">Admin key</label>
-  <input id="adminKey" type="password" spellcheck="false" autocomplete="off"
-         placeholder="the admin key printed at server startup">
+      <label for="adminKey">Admin key</label>
+      <input id="adminKey" type="password" spellcheck="false" autocomplete="off"
+             placeholder="the admin key printed at server startup">
+      <p class="field-hint">Printed in the server window at startup — a dashboard
+      client API key will not work here. Saved only in this browser.</p>
 
-  <label for="labelInput">Label (optional)</label>
-  <input id="labelInput" type="text" spellcheck="false"
-         placeholder="e.g. My laptop">
+      <label for="labelInput">Label <span class="opt">(optional)</span></label>
+      <input id="labelInput" type="text" spellcheck="false"
+             placeholder="e.g. My laptop">
+    </div>
 
-  <p class="hint">Server must be running first (<code>run.bat</code> on Windows, <code>./run.sh</code> elsewhere, in the
-  project folder) and you must be signed in at
-  <a href="https://gemini.google.com" target="_blank">gemini.google.com</a>
-  in this browser. The admin key is saved only in this browser.</p>
+    <button id="connectBtn">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M4 19h16"/></svg>
+      Import account
+    </button>
+    <div id="status" role="status"></div>
+    <button id="openDashBtn">Open dashboard</button>
+
+    <p class="hint">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-3.6 8-10V5l-8-3-8 3v7c0 6.4 8 10 8 10z"/><path d="m9 11.5 2 2 4-4.5"/></svg>
+      <span>Server must be running first (<code>run.bat</code> on Windows, <code>./run.sh</code> elsewhere, in the
+      project folder) and you must be signed in at
+      <a href="https://gemini.google.com" target="_blank">gemini.google.com</a>
+      in this browser. Full cookie values are never shown or stored by this extension.</span>
+    </p>
+  </div>
 
   <script src="popup.js"></script>
 </body>

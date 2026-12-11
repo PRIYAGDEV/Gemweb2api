@@ -18,6 +18,12 @@ same OpenAI-compatible surface), with:
     (capture_cookies.py / POST /admin/capture-cookies) instead of
     copy-pasting them from DevTools.
   * Multimodal image input via Gemini Web's resumable upload.
+  * Image generation/editing (Nano Banana 3 and family, Imagen 4) and
+    video generation jobs (Gemini Omni 1.2 Flash, Veo 3.1 tiers)
+    through the same signed-in session, with per-account Google AI
+    plan detection (conservative; manual override always wins),
+    plan-aware routing, clear plan-limit errors and opt-in, always
+    reported auto_fallback. Media is never fabricated.
   * Management dashboard at /dashboard (muse2api-style): request volume,
     error rate and latency, API key management, model list, live request
     log, and runtime config — admin key in browser localStorage.
@@ -203,6 +209,483 @@ ALIASES = {
 
 DEFAULT_MODEL = "gemini-4-neon"
 
+DEFAULT_IMAGE_MODEL = "nano-banana-3"
+DEFAULT_VIDEO_MODEL = "gemini-omni-1.2-flash"
+
+# Display names for the chat registry above (ids stay the API contract;
+# these are only what the dashboard / chat picker show a human).
+_CHAT_DISPLAY_NAMES = {
+    "gemini-4-carbon": "Gemini 4 Carbon",
+    "gemini-4-neon": "Gemini 4 Neon",
+    "gemini-4-hydrogen": "Gemini 4 Hydrogen",
+    "gemini-4-argon": "Gemini 4 Argon",
+    "gemini-4-live": "Gemini 4 Live",
+    "gemini-4-live-translate": "Gemini 4 Live Translate",
+    "gemini-3.1-pro": "Gemini 3.1 Pro",
+    "gemini-3-pro": "Gemini 3 Pro",
+    "gemini-3.8-flash": "Gemini 3.8 Flash",
+    "gemini-3.7-flash": "Gemini 3.7 Flash",
+    "gemini-3.6-flash": "Gemini 3.6 Flash",
+    "gemini-3.5-flash": "Gemini 3.5 Flash",
+    "gemini-3.5-flash-thinking": "Gemini 3.5 Flash Thinking",
+    "gemini-3.5-flash-thinking-lite": "Gemini 3.5 Flash Thinking Lite",
+    "gemini-3.5-flash-lite": "Gemini 3.5 Flash Lite",
+    "gemini-2.5-pro": "Gemini 2.5 Pro",
+    "gemini-2.5-flash": "Gemini 2.5 Flash",
+    "gemini-auto": "Gemini Auto",
+    "gemini-flash-lite": "Gemini Flash Lite",
+}
+
+_CHAT_CAPABILITIES = {
+    "chat": True, "tools": True, "skills": True,
+    "image_input": True, "video_input": True, "file_input": True,
+}
+
+for _chat_name, _chat_cfg in MODELS.items():
+    _chat_cfg.update({
+        "kind": "chat",
+        "display_name": _CHAT_DISPLAY_NAMES.get(
+            _chat_name, _chat_name.replace("-", " ").title()),
+        "default_for": "chat" if _chat_name == DEFAULT_MODEL else None,
+        "capabilities": dict(_CHAT_CAPABILITIES),
+        # Mode 3 is Gemini Web's PRO category: real Pro routing needs a
+        # paid Google AI plan. Chat is deliberately NOT hard-gated on
+        # this (a free session still answers, Gemini Web just routes it
+        # to a standard model upstream); the plan only steers account
+        # preference and the honest labels in /v1/models.
+        "required_plan": "pro" if _chat_cfg.get("mode") == 3 else "free",
+    })
+del _chat_name, _chat_cfg
+
+_IMAGE_ASPECTS = ["16:9", "4:3", "1:1", "3:4", "9:16"]
+
+# Image / video generation models (facts checked 2026-12-11). These run
+# through the same signed-in Gemini Web session as chat: Gemini Web
+# itself picks the generation model behind the chat surface, so the
+# gateway asks for the named model in the generation prompt and reports
+# what came back — the exact sub-model Google used is upstream's call
+# and is never fabricated here. context_window / max_output_tokens are
+# null because generation models do not expose a chat context.
+MODELS.update({
+    "nano-banana-3": {
+        "mode": 1, "think": 4, "kind": "image",
+        "display_name": "Nano Banana 3", "default_for": "image",
+        "context_window": None, "max_output_tokens": None,
+        "required_plan": "free",
+        "desc": "Nano Banana 3 (8 Dec 2026) — Google's best image model: precision object edits, layers, transparent backgrounds, character consistency, native 1K/2K with 4K/8K upscale, up to 4 images at once (10 on Google AI Pro/Ultra). SynthID watermark.",
+        "capabilities": {
+            "generate": True, "edit": True, "aspect_ratios": list(_IMAGE_ASPECTS),
+            "max_images": 10, "resolutions": ["1K", "2K", "4K", "8K"],
+            "transparent_background": True, "paid_plan": False,
+            "notes": "Free accounts: up to 4 images at 1K. Google AI Pro/Ultra: up to 10 images, 2K native with 4K/8K upscale. SynthID watermark.",
+        },
+    },
+    "nano-banana-pro": {
+        "mode": 3, "think": 4, "kind": "image",
+        "display_name": "Nano Banana Pro", "default_for": None,
+        "context_window": None, "max_output_tokens": None,
+        "required_plan": "pro",
+        "desc": "Nano Banana Pro — the paid tier with the most control over composition, text and detail. Needs a Google AI Pro (or Ultra) account.",
+        "capabilities": {
+            "generate": True, "edit": True, "aspect_ratios": list(_IMAGE_ASPECTS),
+            "max_images": 10, "resolutions": ["1K", "2K", "4K"],
+            "transparent_background": False, "paid_plan": "pro",
+            "notes": "Paid Google AI plan (Pro/Ultra); the most control. Plus access may vary, so Pro is the required plan here.",
+        },
+    },
+    "nano-banana-2.1": {
+        "mode": 1, "think": 4, "kind": "image",
+        "display_name": "Nano Banana 2.1", "default_for": None,
+        "context_window": None, "max_output_tokens": None,
+        "required_plan": "free",
+        "desc": "Nano Banana 2.1 — previous generation, strong all-round generation and editing.",
+        "capabilities": {
+            "generate": True, "edit": True, "aspect_ratios": list(_IMAGE_ASPECTS),
+            "max_images": 4, "resolutions": ["1K", "2K"],
+            "transparent_background": False, "paid_plan": False,
+            "notes": "2K needs a paid Google AI plan; free accounts get 1K.",
+        },
+    },
+    "nano-banana-2": {
+        "mode": 1, "think": 4, "kind": "image",
+        "display_name": "Nano Banana 2", "default_for": None,
+        "context_window": None, "max_output_tokens": None,
+        "required_plan": "free",
+        "desc": "Nano Banana 2 — earlier generation image generation and editing.",
+        "capabilities": {
+            "generate": True, "edit": True, "aspect_ratios": list(_IMAGE_ASPECTS),
+            "max_images": 4, "resolutions": ["1K", "2K"],
+            "transparent_background": False, "paid_plan": False,
+            "notes": "2K needs a paid Google AI plan; free accounts get 1K.",
+        },
+    },
+    "nano-banana-2-lite": {
+        "mode": 6, "think": 4, "kind": "image",
+        "display_name": "Nano Banana 2 Lite", "default_for": None,
+        "context_window": None, "max_output_tokens": None,
+        "required_plan": "free",
+        "desc": "Nano Banana 2 Lite — the speed tier: fastest images, 1K.",
+        "capabilities": {
+            "generate": True, "edit": True, "aspect_ratios": list(_IMAGE_ASPECTS),
+            "max_images": 4, "resolutions": ["1K"],
+            "transparent_background": False, "paid_plan": False,
+            "notes": "Speed tier, 1K only.",
+        },
+    },
+    "nano-banana": {
+        "mode": 1, "think": 4, "kind": "image",
+        "display_name": "Nano Banana", "default_for": None,
+        "context_window": None, "max_output_tokens": None,
+        "required_plan": "free",
+        "desc": "Nano Banana (original, Gemini 2.5 Flash Image) — the model that started the line.",
+        "capabilities": {
+            "generate": True, "edit": True, "aspect_ratios": list(_IMAGE_ASPECTS),
+            "max_images": 4, "resolutions": ["1K"],
+            "transparent_background": False, "paid_plan": False,
+            "notes": "Original Nano Banana (Gemini 2.5 Flash Image), 1K.",
+        },
+    },
+    "imagen-4": {
+        "mode": 1, "think": 4, "kind": "image",
+        "display_name": "Imagen 4", "default_for": None,
+        "context_window": None, "max_output_tokens": None,
+        "required_plan": "free",
+        "desc": "Imagen 4 — Google's dedicated text-to-image model (generation only, no image editing here).",
+        "capabilities": {
+            "generate": True, "edit": False, "aspect_ratios": list(_IMAGE_ASPECTS),
+            "max_images": 4, "resolutions": ["1K", "2K"],
+            "transparent_background": False, "paid_plan": False,
+            "notes": "Dedicated text-to-image; use a Nano Banana model for edits. 2K needs a paid Google AI plan.",
+        },
+    },
+    "gemini-omni-1.2-flash": {
+        "mode": 1, "think": 4, "kind": "video",
+        "display_name": "Gemini Omni 1.2 Flash", "default_for": "video",
+        "context_window": None, "max_output_tokens": None,
+        "required_plan": "pro",
+        "desc": "Gemini Omni 1.2 Flash — video generation and editing in the Gemini app, 3-10 seconds (15 on Ultra), image/video inputs. Needs a paid Google AI plan.",
+        "capabilities": {
+            "generate": True, "edit": True,
+            "aspect_ratios": ["16:9", "9:16", "1:1"],
+            "durations": [3, 5, 8, 10, 15], "resolutions": ["720p", "1080p"],
+            "audio": True, "image_input": True, "paid_plan": "pro",
+            "notes": "Paid Google AI plan in the Gemini app (Plus may vary, so Pro is required here). 3-10s, 15s on Ultra. Generation is asynchronous upstream and can take minutes.",
+        },
+    },
+    "veo-3.1": {
+        "mode": 1, "think": 4, "kind": "video",
+        "display_name": "Veo 3.1", "default_for": None,
+        "context_window": None, "max_output_tokens": None,
+        "required_plan": "pro",
+        "desc": "Veo 3.1 Standard — 8-second clips with native audio, up to 4K by tier. Lives in Flow and the Gemini API; it may NOT be reachable through Gemini Web cookies, in which case this endpoint returns Gemini's own refusal instead of a video.",
+        "capabilities": {
+            "generate": True, "edit": False,
+            "aspect_ratios": ["16:9", "9:16"],
+            "durations": [8], "resolutions": ["720p", "1080p", "4K"],
+            "audio": True, "image_input": True, "paid_plan": "pro",
+            "notes": "Flow + Gemini API model; may not be reachable via Gemini Web cookies. 8s, native audio, 4K on the top tier. Gemini Omni is the in-app default.",
+        },
+    },
+    "veo-3.1-fast": {
+        "mode": 1, "think": 4, "kind": "video",
+        "display_name": "Veo 3.1 Fast", "default_for": None,
+        "context_window": None, "max_output_tokens": None,
+        "required_plan": "pro",
+        "desc": "Veo 3.1 Fast — faster 8-second clips with native audio. Flow / Gemini API model; may NOT be reachable through Gemini Web cookies.",
+        "capabilities": {
+            "generate": True, "edit": False,
+            "aspect_ratios": ["16:9", "9:16"],
+            "durations": [8], "resolutions": ["720p", "1080p"],
+            "audio": True, "image_input": True, "paid_plan": "pro",
+            "notes": "Flow + Gemini API model; may not be reachable via Gemini Web cookies. 8s, native audio.",
+        },
+    },
+    "veo-3.1-lite": {
+        "mode": 6, "think": 4, "kind": "video",
+        "display_name": "Veo 3.1 Lite", "default_for": None,
+        "context_window": None, "max_output_tokens": None,
+        "required_plan": "pro",
+        "desc": "Veo 3.1 Lite — the light 8-second tier with native audio. Flow / Gemini API model; may NOT be reachable through Gemini Web cookies.",
+        "capabilities": {
+            "generate": True, "edit": False,
+            "aspect_ratios": ["16:9", "9:16"],
+            "durations": [8], "resolutions": ["720p"],
+            "audio": True, "image_input": True, "paid_plan": "pro",
+            "notes": "Flow + Gemini API model; may not be reachable via Gemini Web cookies. 8s, native audio, 720p.",
+        },
+    },
+})
+
+ALIASES.update({
+    "gemini-nano-banana-3": "nano-banana-3",
+    "nano-banana-3.0": "nano-banana-3",
+    "omni-1.2-flash": "gemini-omni-1.2-flash",
+    "gemini-omni": "gemini-omni-1.2-flash",
+    "omni": "gemini-omni-1.2-flash",
+    "veo": "veo-3.1",
+    "imagen": "imagen-4",
+})
+
+MEDIA_ENDPOINTS = {
+    "image": "POST /v1/images/generations (or /v1/images/edits)",
+    "video": "POST /v1/videos/generations",
+    "chat": "POST /v1/chat/completions",
+}
+
+
+def _models_of_kind(kind):
+    return [n for n, c in MODELS.items() if c.get("kind", "chat") == kind]
+
+
+# ---------------------------------------------------------------------------
+# Google AI plans — one capability matrix, best-known limits.
+#
+# Gemini Web is always the final judge: this matrix only decides which
+# connected account a request is leased to, what the GUI offers, and
+# when a request is refused locally with a clear reason instead of
+# burning an upstream call that is certain to paywall. Google can
+# change limits at any time; learned paywall blocks and successes (see
+# the media section) correct the matrix per account as reality reports
+# in. "unknown" is deliberately permissive: a failed detection must
+# never lock anyone out, so unknown accounts may attempt everything
+# and upstream decides.
+# ---------------------------------------------------------------------------
+
+PLAN_RANK = {"free": 0, "plus": 1, "pro": 2, "ultra": 3}
+PLAN_LABELS = {"free": "Free", "plus": "Google AI Plus",
+               "pro": "Google AI Pro", "ultra": "Google AI Ultra",
+               "unknown": "Unknown"}
+
+PLAN_CAPABILITIES = {
+    "free": {
+        "chat": True, "pro_chat": False, "images": True, "video": False,
+        "nano_banana_pro": False, "max_images": 4,
+        "image_resolutions": ["1K"], "max_video_seconds": 0,
+        "notes": "Standard chat and Nano Banana 3 (up to 4 images, 1K). No Nano Banana Pro, no Omni video.",
+    },
+    "plus": {
+        "chat": True, "pro_chat": False, "images": True, "video": False,
+        "nano_banana_pro": False, "max_images": 4,
+        "image_resolutions": ["1K"], "max_video_seconds": 0,
+        "notes": "Higher usage limits than Free; video and Nano Banana Pro access on Plus may vary by account and region, so this gateway does not promise them. Set a manual plan override if your Plus account does have them.",
+    },
+    "pro": {
+        "chat": True, "pro_chat": True, "images": True, "video": True,
+        "nano_banana_pro": True, "max_images": 10,
+        "image_resolutions": ["1K", "2K", "4K", "8K"],
+        "max_video_seconds": 10,
+        "notes": "Pro chat, Nano Banana Pro, up to 10 images, 2K native (4K/8K upscale where the model supports it), Omni video up to 10s.",
+    },
+    "ultra": {
+        "chat": True, "pro_chat": True, "images": True, "video": True,
+        "nano_banana_pro": True, "max_images": 10,
+        "image_resolutions": ["1K", "2K", "4K", "8K"],
+        "max_video_seconds": 15,
+        "notes": "Highest limits: Omni up to 15s, best tiers and resolutions.",
+    },
+    "unknown": {
+        "chat": True, "pro_chat": True, "images": True, "video": True,
+        "nano_banana_pro": True, "max_images": 10,
+        "image_resolutions": ["1K", "2K", "4K", "8K"],
+        "max_video_seconds": 15,
+        "notes": "Plan not detected yet: attempts are allowed and Gemini Web decides. Renew the account to re-detect, or set the plan manually in the dashboard.",
+    },
+}
+
+
+def _effective_plan(account):
+    """Manual override wins; otherwise the detected plan (or unknown)."""
+    override = (account or {}).get("plan_override") or "auto"
+    if override in PLAN_RANK:
+        return override
+    detected = (account or {}).get("plan_detected") or "unknown"
+    return detected if detected in PLAN_RANK else "unknown"
+
+
+def _plan_source(account):
+    if (account or {}).get("plan_override") in PLAN_RANK:
+        return "manual"
+    if (account or {}).get("plan_detected") in PLAN_RANK:
+        return "detected"
+    if (account or {}).get("capabilities_confirmed"):
+        return "learned"
+    return "unknown"
+
+
+def _account_blocks(account):
+    """Learned capability blocks still in force (expired ones dropped).
+
+    A block is only ever written on a CLEAR upstream paywall, expires
+    after plan_block_ttl_sec (default 7 days), and is cleared early by
+    Renew or a manual plan change — never by a transient error.
+    """
+    blocks = (account or {}).get("capability_blocks") or {}
+    if not isinstance(blocks, dict):
+        return {}
+    try:
+        ttl = float(CONFIG.get("plan_block_ttl_sec", 604800))
+    except (TypeError, ValueError):
+        ttl = 604800.0
+    now = time.time()
+    active = {}
+    for name, block in blocks.items():
+        if not isinstance(block, dict):
+            continue
+        if ttl > 0 and (block.get("at") or 0) + ttl <= now:
+            continue
+        active[name] = {"at": block.get("at"),
+                        "reason": str(block.get("reason") or "")[:300]}
+    return active
+
+
+def _account_capabilities(account):
+    """Effective capabilities for one account: the plan matrix, minus
+    learned blocks, plus capabilities a real success confirmed."""
+    caps = dict(PLAN_CAPABILITIES[_effective_plan(account)])
+    confirmed = (account or {}).get("capabilities_confirmed") or {}
+    if "nano_banana_pro" in confirmed:
+        caps["nano_banana_pro"] = True
+    if any(k in confirmed for k in ("omni_video", "veo_video")):
+        caps["video"] = True
+        caps["max_video_seconds"] = max(caps["max_video_seconds"], 10)
+    blocks = _account_blocks(account)
+    if "images" in blocks:
+        caps["images"] = False
+    if "nano_banana_pro" in blocks:
+        caps["nano_banana_pro"] = False
+    if "omni_video" in blocks and "veo_video" in blocks:
+        caps["video"] = False
+    return caps
+
+
+def _capability_for_model(name, cfg):
+    """Learned-block / confirmation key for a generation model."""
+    if name == "nano-banana-pro":
+        return "nano_banana_pro"
+    if cfg.get("kind") == "video":
+        return "veo_video" if name.startswith("veo") else "omni_video"
+    if cfg.get("kind") == "image":
+        return "images"
+    return "chat"
+
+
+def _model_plan_limits(name, cfg):
+    """Per-plan limits for /v1/models (null where the plan cannot use
+    the model at all). Chat is never null: a Pro chat model on a free
+    session still answers, Gemini Web just routes it upstream."""
+    kind = cfg.get("kind", "chat")
+    caps = cfg.get("capabilities") or {}
+    limits = {}
+    for plan in ("free", "plus", "pro", "ultra"):
+        matrix = PLAN_CAPABILITIES[plan]
+        if kind == "chat":
+            entry = {"chat": True, "pro_chat": bool(matrix["pro_chat"])}
+            if cfg.get("required_plan") == "pro" and not matrix["pro_chat"]:
+                entry["notes"] = ("Answers, but Gemini Web may route a %s "
+                                  "session to a standard model; real Pro "
+                                  "routing needs Google AI Pro."
+                                  % PLAN_LABELS[plan])
+            limits[plan] = entry
+        elif PLAN_RANK[plan] < PLAN_RANK[cfg.get("required_plan", "free")]:
+            limits[plan] = None
+        elif kind == "image":
+            limits[plan] = {
+                "max_images": min(caps.get("max_images", 4),
+                                  matrix["max_images"]),
+                "resolutions": [r for r in caps.get("resolutions", [])
+                                if r in matrix["image_resolutions"]],
+            }
+        else:
+            limits[plan] = {
+                "max_video_seconds": min(max(caps.get("durations") or [0]),
+                                         matrix["max_video_seconds"]),
+                # 4K video is Ultra in the request rules; the model
+                # list must not promise it to Pro.
+                "resolutions": [r for r in caps.get("resolutions", [])
+                                if r != "4K" or plan == "ultra"],
+            }
+    return limits
+
+
+def _plan_counts(accounts):
+    counts = {"free": 0, "plus": 0, "pro": 0, "ultra": 0, "unknown": 0}
+    for account in accounts:
+        counts[_effective_plan(account)] += 1
+    return counts
+
+
+def _best_plan(accounts):
+    """Highest KNOWN plan among accounts, or None (unknown is unranked)."""
+    known = [_effective_plan(a) for a in accounts
+             if _effective_plan(a) in PLAN_RANK]
+    return max(known, key=lambda p: PLAN_RANK[p]) if known else None
+
+
+def _connected_plans_label(accounts):
+    plans = []
+    for account in accounts:
+        label = PLAN_LABELS[_effective_plan(account)]
+        if label not in plans:
+            plans.append(label)
+    return ", ".join(plans) or "none"
+
+
+def _account_can(account, capability, required_plan):
+    """(state, tier) for one account vs a capability + required plan.
+
+    state "known": plan (or a learned success) covers it; tier is the
+    plan rank, so routing can prefer the lowest sufficient plan.
+    state "unknown": plan undetected — may attempt when no known-capable
+    account exists. state None: insufficient plan or a learned block.
+    """
+    if capability in _account_blocks(account):
+        return None, None
+    plan = _effective_plan(account)
+    if capability in ((account or {}).get("capabilities_confirmed") or {}) \
+            and capability != "images" \
+            and PLAN_RANK.get(required_plan, 0) <= PLAN_RANK["pro"]:
+        # A real success proves the capability (a paid tier), but not
+        # Ultra-only options like a 15-second clip.
+        return "known", max(PLAN_RANK.get(plan, 2), 2)
+    if plan == "unknown":
+        return "unknown", 10
+    if PLAN_RANK[plan] >= PLAN_RANK.get(required_plan, 0):
+        return "known", PLAN_RANK[plan]
+    return None, None
+
+
+def _model_availability(name, cfg, accounts=None):
+    """(available, lock_reason) for /v1/models.
+
+    True when a healthy connected account is known-capable, False only
+    when every healthy account is KNOWN to be insufficient (or blocked
+    by a real paywall), and None when the gateway cannot know (no
+    accounts yet, or only undetected plans) — the GUI must not lock a
+    model on a guess.
+    """
+    if accounts is None:
+        accounts = _healthy_accounts(load_accounts())
+    if not accounts:
+        return None, None
+    if cfg.get("kind", "chat") == "chat":
+        return True, None
+    capability = _capability_for_model(name, cfg)
+    states = [_account_can(a, capability, cfg.get("required_plan", "free"))[0]
+              for a in accounts]
+    if "known" in states:
+        return True, None
+    if "unknown" in states:
+        return None, None
+    if all(capability in _account_blocks(a) for a in accounts):
+        return False, ("Gemini Web paywalled this for every connected "
+                       "account recently; Renew an account to retry, or "
+                       "connect a %s account."
+                       % PLAN_LABELS[cfg.get("required_plan", "pro")])
+    return False, ("Needs %s — connected accounts: %s"
+                   % (PLAN_LABELS[cfg.get("required_plan", "pro")],
+                      _connected_plans_label(accounts)))
+
+
 
 def resolve_model(name, default=DEFAULT_MODEL):
     """Resolve a requested model name.
@@ -290,6 +773,21 @@ DEFAULT_CONFIG = {
     "update_check_repo": "PRIYAGDEV/Gemweb2api",
     "attachment_max_bytes": 52428800,  # 50 MB cap for PDF / audio attachments
     "diagnostics_timeout_sec": 5,      # doctor / diagnostics network probe
+    # Image / video generation. One upstream call each (no silent
+    # retries spending quota); video gets the long timeout because
+    # Gemini renders clips asynchronously.
+    "image_timeout_sec": 300,
+    "video_timeout_sec": 900,
+    "video_job_retention_days": 7,     # finished jobs kept in data/
+    "generated_media_max_bytes": 26214400,  # 25 MB b64_json download cap
+    # Google AI plans: best-effort detection from the signed-in app
+    # page, unknown plans may still attempt gated models when no
+    # known-capable account exists, learned paywall blocks expire,
+    # and auto_fallback (substitute/clamp, always reported) is opt-in.
+    "plan_detection_enabled": True,
+    "plan_try_unknown": True,
+    "plan_block_ttl_sec": 604800,      # 7 days
+    "auto_fallback": False,
 }
 
 CONFIG = dict(DEFAULT_CONFIG)
@@ -447,10 +945,11 @@ def _ssl_context():
     return ssl.create_default_context()
 
 
-def _opener():
+def _opener(extra_handlers=None):
     """urllib opener honouring the configured proxy."""
     proxy = CONFIG.get("proxy")
     handlers = [urllib.request.HTTPSHandler(context=_ssl_context())]
+    handlers.extend(extra_handlers or [])
     if proxy:
         handlers.insert(0, urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
     return urllib.request.build_opener(*handlers)
@@ -1555,6 +2054,7 @@ def _run_chat(model_name, messages, tools=None, tool_choice=None,
     name, cfg, err = resolve_model(model_name)
     if err:
         raise ValueError(err)
+    _ensure_chat_model(name, cfg)
     prompt, media = messages_to_prompt(messages, tools, tool_choice)
     prompt_tokens = _check_context(prompt, cfg)
     _ctx_set(model=name)
@@ -1577,7 +2077,7 @@ def _run_chat(model_name, messages, tools=None, tool_choice=None,
         # Acquire a concurrency slot (waits briefly when every healthy
         # account is busy, then raises a clear 503 GatewayError). The
         # slot is released in `finally`, so errors can never leak it.
-        account = _acquire_account()
+        account = _acquire_account(account_filter=_chat_account_filter(cfg))
         _ctx_set(account=account, account_id=(account or {}).get("id") or "default")
         try:
             text = _once(_upload_media(media) if media else None)
@@ -1599,7 +2099,8 @@ def _run_chat(model_name, messages, tools=None, tool_choice=None,
     clean, calls = parse_tool_calls(text)
     if not calls and tools and tool_choice not in (None, "none", "auto"):
         # tool_choice asked for a call but none came back: one firm retry.
-        retry_account = _acquire_account()
+        retry_account = _acquire_account(
+            account_filter=_chat_account_filter(cfg))
         _ctx_set(account=retry_account,
                  account_id=(retry_account or {}).get("id") or "default")
         try:
@@ -1611,6 +2112,1307 @@ def _run_chat(model_name, messages, tools=None, tool_choice=None,
             _release_account(retry_account)
         clean, calls = parse_tool_calls(text)
     return clean, calls, prompt_tokens, name, cfg
+
+
+# ---------------------------------------------------------------------------
+# Image / video generation — Nano Banana, Imagen, Omni, Veo
+#
+# Protocol approach, and its limits, stated plainly:
+#
+# Gemini Web has no documented generation API. What is established from
+# the web app's own behaviour and public reverse-engineering write-ups
+# is that generation happens INSIDE the same signed-in chat session and
+# the same StreamGenerate call this gateway already speaks: ask in
+# natural language ("generate an image of ...") and the response
+# carries the finished media as Google CDN URLs (generated images at
+# lh3.googleusercontent.com/gg-dl/... or /gg/..., finished videos at
+# *.usercontent.google.com/download?...filename=video.mp4, sometimes
+# double-escaped), next to a placeholder like
+# googleusercontent.com/image_generation_content/0 in the reply text.
+# Public notes disagree about undocumented "media tool" payload slots
+# (and wrong values there are reported to make Google reject the whole
+# request), so this gateway does NOT guess at speculative flags: it
+# sends a well-formed generation prompt naming the requested model and
+# options through the leased account's session, uploads edit/reference
+# images through the existing resumable upload, and then extracts media
+# from the FULL raw response rather than one fragile positional slot.
+#
+# Consequences, honestly: Google decides the exact sub-model behind the
+# chat surface, so "nano-banana-2.1" is a request, not a guarantee;
+# video is asynchronous upstream, so a request can come back "still
+# generating" with no URL yet; Veo lives in Flow / the Gemini API and
+# may simply not be reachable through web cookies. Every one of those
+# outcomes is reported as a clear error naming the likely cause. Media
+# is never fabricated, and a text-only reply is never dressed up as a
+# success. Live generation cannot be verified in a sandbox without a
+# signed-in account — a real Windows account is the real test.
+# ---------------------------------------------------------------------------
+
+MEDIA_INPUT_MAX_BYTES = 25 * 1024 * 1024   # per edit / reference image
+MEDIA_INPUT_MAX_COUNT = 8
+GENERATED_MEDIA_MAX_BYTES = 25 * 1024 * 1024
+
+# Hosts Gemini Web actually serves generated media from. The b64_json
+# download is restricted to these (suffix match), over HTTPS, behind
+# the SSRF guard, with redirects re-checked — account cookies are only
+# ever sent to a host on this list, and only after an anonymous fetch
+# was refused.
+GOOGLE_MEDIA_HOST_SUFFIXES = (
+    "googleusercontent.com",      # lh3.../gg-dl generated images, CDN
+    "usercontent.google.com",     # contribution/work download URLs
+    "storage.googleapis.com",     # signed Google storage objects
+)
+
+
+def _resolve_media_model(name, kind):
+    """Strict model resolution for generation endpoints.
+
+    Unlike chat (where an unknown id falls back to the default so odd
+    clients keep working), a generation request must never silently
+    become a different model: unknown ids and wrong-kind ids are clear
+    400s listing what this endpoint accepts.
+    """
+    default = DEFAULT_IMAGE_MODEL if kind == "image" else DEFAULT_VIDEO_MODEL
+    requested = str(name or default).strip() or default
+    base = requested.split("@think=")[0].strip()
+    canonical = ALIASES.get(base, base)
+    cfg = MODELS.get(canonical)
+    if cfg is None:
+        raise ValueError(
+            "Unknown %s model '%s'. %s models: %s"
+            % (kind, requested, kind.capitalize(),
+               ", ".join(_models_of_kind(kind))))
+    if cfg.get("kind", "chat") != kind:
+        raise ValueError(
+            "'%s' is a %s model, not an %s model. Use %s for it, or pick "
+            "one of: %s"
+            % (canonical, cfg.get("kind", "chat"), kind,
+               MEDIA_ENDPOINTS[cfg.get("kind", "chat")],
+               ", ".join(_models_of_kind(kind))))
+    return canonical, dict(cfg)
+
+
+def _ensure_chat_model(name, cfg):
+    """A generation model asked to chat is a clear 400, not a fallback."""
+    kind = (cfg or {}).get("kind", "chat")
+    if kind != "chat":
+        raise ValueError(
+            "'%s' is an %s generation model and cannot chat. Use %s, or "
+            "pick a chat model such as %s."
+            % (name, kind, MEDIA_ENDPOINTS[kind], DEFAULT_MODEL))
+
+
+def _opt_bool(value, default=False):
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return bool(value)
+
+
+def _opt_int(body, key, default=None):
+    value = body.get(key)
+    if value in (None, ""):
+        return default
+    try:
+        if isinstance(value, bool):
+            raise ValueError
+        return int(float(value)) if isinstance(value, str) else int(value)
+    except (TypeError, ValueError):
+        raise ValueError("%s must be an integer" % key)
+
+
+def _media_prompt_text(body):
+    prompt = body.get("prompt")
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError("prompt is required (a non-empty string)")
+    if len(prompt) > 20000:
+        raise ValueError("prompt is too long (%d chars > 20000 max)"
+                         % len(prompt))
+    return prompt.strip()
+
+
+def _aspect_from_size(size, allowed):
+    """Map an OpenAI-style size ("1024x1024", "1792x1024") to the
+    nearest aspect ratio the model actually offers."""
+    match = re.match(r"^\s*(\d+)\s*[xX]\s*(\d+)\s*$", str(size or ""))
+    if not match:
+        if str(size or "").strip().lower() in ("", "auto"):
+            return None
+        raise ValueError("size must look like '1024x1024' (or use "
+                         "aspect_ratio instead)")
+    width, height = int(match.group(1)), int(match.group(2))
+    if not width or not height:
+        raise ValueError("size must look like '1024x1024'")
+    ratio = width / float(height)
+
+    def _distance(aspect):
+        w, h = aspect.split(":")
+        return abs(ratio - int(w) / float(h))
+
+    return min(allowed, key=_distance)
+
+
+def _validate_aspect(body, cfg):
+    allowed = (cfg.get("capabilities") or {}).get("aspect_ratios") or []
+    aspect = body.get("aspect_ratio") or body.get("aspectRatio")
+    if aspect:
+        aspect = str(aspect).strip().replace("/", ":").replace("x", ":")
+        if aspect not in allowed:
+            raise ValueError("aspect_ratio must be one of: %s"
+                             % ", ".join(allowed))
+        return aspect
+    if body.get("size"):
+        return _aspect_from_size(body.get("size"), allowed)
+    return None
+
+
+def _validate_image_resolution(body, cfg):
+    value = body.get("resolution")
+    if value in (None, ""):
+        return None
+    text = str(value).strip().upper().replace(" ", "")
+    text = {"1024": "1K", "2048": "2K", "4096": "4K", "8192": "8K",
+            "1024PX": "1K", "2048PX": "2K"}.get(text, text)
+    allowed = (cfg.get("capabilities") or {}).get("resolutions") or []
+    if text not in allowed:
+        raise ValueError("resolution must be one of: %s"
+                         % ", ".join(allowed))
+    return text
+
+
+def _validate_video_resolution(body, cfg):
+    value = body.get("resolution")
+    if value in (None, ""):
+        return None
+    text = str(value).strip().lower().replace(" ", "")
+    text = {"720": "720p", "1080": "1080p", "4k": "4K", "2160p": "4K",
+            "2160": "4K"}.get(text, text)
+    allowed = (cfg.get("capabilities") or {}).get("resolutions") or []
+    if text not in allowed:
+        raise ValueError("resolution must be one of: %s"
+                         % ", ".join(allowed))
+    return text
+
+
+def _validate_image_opts(body, cfg):
+    caps = cfg.get("capabilities") or {}
+    n = _opt_int(body, "n", 1)
+    if n < 1:
+        raise ValueError("n must be at least 1")
+    if n > caps.get("max_images", 4):
+        raise ValueError(
+            "n=%d is more than %s can make at once (%d max)"
+            % (n, cfg.get("display_name"), caps.get("max_images", 4)))
+    response_format = str(body.get("response_format") or "url").strip().lower()
+    if response_format not in ("url", "b64_json"):
+        raise ValueError("response_format must be 'url' or 'b64_json'")
+    quality = body.get("quality")
+    if quality is not None and str(quality).lower() not in (
+            "auto", "low", "medium", "high", "standard", "hd"):
+        raise ValueError("quality must be auto, low, medium, high, "
+                         "standard or hd")
+    transparent = _opt_bool(body.get("transparent_background"), False)
+    if transparent and not caps.get("transparent_background"):
+        raise ValueError(
+            "%s does not offer transparent backgrounds here; "
+            "nano-banana-3 does." % cfg.get("display_name"))
+    return {
+        "prompt": _media_prompt_text(body),
+        "n": n,
+        "aspect_ratio": _validate_aspect(body, cfg),
+        "resolution": _validate_image_resolution(body, cfg),
+        "response_format": response_format,
+        "quality": str(quality).lower() if quality else None,
+        "style": str(body.get("style"))[:200] if body.get("style") else None,
+        "transparent_background": transparent,
+    }
+
+
+def _validate_video_opts(body, cfg):
+    caps = cfg.get("capabilities") or {}
+    durations = caps.get("durations") or [8]
+    duration = _opt_int(body, "duration", None)
+    if duration is None:
+        duration = _opt_int(body, "seconds", 8)
+    if duration < min(durations) or duration > max(durations):
+        raise ValueError(
+            "duration must be between %d and %d seconds for %s "
+            "(offered: %s)"
+            % (min(durations), max(durations), cfg.get("display_name"),
+               ", ".join("%ds" % d for d in durations)))
+    return {
+        "prompt": _media_prompt_text(body),
+        "duration": duration,
+        "aspect_ratio": _validate_aspect(body, cfg),
+        "resolution": _validate_video_resolution(body, cfg),
+        "audio": _opt_bool(body.get("audio"), True),
+    }
+
+
+def _media_input_images(body, files=None, keys=("image", "images")):
+    """Edit / reference inputs -> upload tuples for _upload_media.
+
+    Accepts data URLs, public http(s) URLs (fetched later behind the
+    SSRF guard) and multipart file parts. Size and type are checked
+    here so junk is a 400, not an upstream surprise.
+    """
+    values = []
+    for key in keys:
+        value = body.get(key)
+        if value in (None, ""):
+            continue
+        if isinstance(value, str):
+            values.append(value)
+        elif isinstance(value, list):
+            values.extend(v for v in value if v not in (None, ""))
+        elif isinstance(value, dict) and value.get("url"):
+            values.append(value["url"])
+        else:
+            raise ValueError("%s must be a URL, a data URL, or a list of "
+                             "them" % key)
+    inputs = []
+    for value in values:
+        if not isinstance(value, str):
+            raise ValueError("input images must be URLs or data URLs")
+        if value.startswith("data:"):
+            decoded = _decode_data_url(value)
+            if not decoded:
+                raise ValueError("input image data URL could not be decoded")
+            data, mime = decoded
+            if not (mime or "").startswith("image/"):
+                raise ValueError("input image must be an image (got %s)" % mime)
+            if len(data) > MEDIA_INPUT_MAX_BYTES:
+                raise ValueError("input image is too large (%d bytes > %d max)"
+                                 % (len(data), MEDIA_INPUT_MAX_BYTES))
+            inputs.append((data, mime, "image"))
+        elif value.startswith(("http://", "https://")):
+            inputs.append(("url:" + value, "image/png", "image"))
+        else:
+            raise ValueError("input image must be an http(s) URL or a "
+                             "data: URL")
+    for filename, mime, data in files or []:
+        if not data:
+            continue
+        mime = (mime or "").split(";")[0].strip().lower()
+        if not mime.startswith("image/"):
+            mime = _detect_mime(data, fallback="")
+        if not mime.startswith("image/"):
+            raise ValueError("uploaded file '%s' is not an image"
+                             % (filename or "image"))
+        if len(data) > MEDIA_INPUT_MAX_BYTES:
+            raise ValueError("uploaded image is too large (%d bytes > %d max)"
+                             % (len(data), MEDIA_INPUT_MAX_BYTES))
+        inputs.append((data, mime, "image", _safe_filename(filename, "image")))
+    if len(inputs) > MEDIA_INPUT_MAX_COUNT:
+        raise ValueError("at most %d input images per request"
+                         % MEDIA_INPUT_MAX_COUNT)
+    return inputs
+
+
+def _parse_multipart(raw, content_type):
+    """Small, bounded multipart/form-data parser (stdlib only, no cgi).
+
+    Returns (fields, files): fields is a dict of text fields, files a
+    list of (field_name, filename, mime, bytes). The caller has already
+    capped the whole body; part count and per-file size are capped here.
+    """
+    match = re.search(r'boundary=(?:"([^"]+)"|([^;]+))', content_type or "")
+    if not match:
+        raise ValueError("multipart/form-data body has no boundary")
+    boundary = (match.group(1) or match.group(2)).strip().encode("utf-8")
+    if not boundary or len(boundary) > 200:
+        raise ValueError("multipart boundary looks wrong")
+    fields, files = {}, []
+    parts = raw.split(b"--" + boundary)
+    if len(parts) > 40:
+        raise ValueError("multipart body has too many parts")
+    for part in parts[1:]:
+        if part.startswith(b"--"):
+            break
+        if part.startswith(b"\r\n"):
+            part = part[2:]
+        elif part.startswith(b"\n"):
+            part = part[1:]
+        if part.endswith(b"\r\n"):
+            part = part[:-2]
+        elif part.endswith(b"\n"):
+            part = part[:-1]
+        head, sep, data = part.partition(b"\r\n\r\n")
+        if not sep:
+            head, sep, data = part.partition(b"\n\n")
+        if not sep:
+            continue
+        headers = {}
+        for line in head.replace(b"\r\n", b"\n").split(b"\n"):
+            key, _, value = line.partition(b":")
+            if value:
+                headers[key.strip().lower().decode("utf-8", "replace")] = \
+                    value.strip().decode("utf-8", "replace")
+        disposition = headers.get("content-disposition", "")
+        name_match = re.search(r'name="([^"]*)"', disposition)
+        if not name_match:
+            continue
+        name = name_match.group(1)
+        file_match = re.search(r'filename="([^"]*)"', disposition)
+        if file_match is not None:
+            if len(data) > MEDIA_INPUT_MAX_BYTES:
+                raise ValueError(
+                    "uploaded file '%s' is too large (%d bytes > %d max)"
+                    % (file_match.group(1) or name, len(data),
+                       MEDIA_INPUT_MAX_BYTES))
+            files.append((name, file_match.group(1),
+                          headers.get("content-type", ""), data))
+        else:
+            fields[name] = data.decode("utf-8", "replace")
+    return fields, files
+
+
+# -- Plan-aware preparation --------------------------------------------------
+
+def _required_plan_for(name, cfg, opts):
+    """Minimum known plan for this model WITH these options."""
+    required = cfg.get("required_plan", "free")
+    kind = cfg.get("kind", "chat")
+    if kind == "image":
+        if (opts.get("n") or 1) > PLAN_CAPABILITIES["free"]["max_images"] \
+                or (opts.get("resolution") or "1K") != "1K":
+            required = max(required, "pro", key=lambda p: PLAN_RANK[p])
+    elif kind == "video":
+        if (opts.get("duration") or 0) > PLAN_CAPABILITIES["pro"]["max_video_seconds"] \
+                or opts.get("resolution") == "4K":
+            required = "ultra"
+    return required
+
+
+def _plan_violations(name, cfg, opts, plan):
+    """Human sentences for everything `plan` cannot do in this request."""
+    matrix = PLAN_CAPABILITIES[plan]
+    label = PLAN_LABELS[plan]
+    problems = []
+    if PLAN_RANK[plan] < PLAN_RANK[cfg.get("required_plan", "free")]:
+        problems.append("%s needs %s" % (
+            cfg.get("display_name", name),
+            PLAN_LABELS[cfg.get("required_plan", "pro")]))
+    if cfg.get("kind") == "image":
+        limit = min((cfg.get("capabilities") or {}).get("max_images", 4),
+                    matrix["max_images"])
+        if (opts.get("n") or 1) > limit:
+            problems.append(
+                "n=%d exceeds the %s limit of %d images at once "
+                "(Google AI Pro allows up to 10)"
+                % (opts["n"], label, limit))
+        if opts.get("resolution") and opts["resolution"] not in \
+                matrix["image_resolutions"]:
+            problems.append(
+                "%s resolution needs Google AI Pro (%s is %s)"
+                % (opts["resolution"], label,
+                   "/".join(matrix["image_resolutions"])))
+    if cfg.get("kind") == "video":
+        if (opts.get("duration") or 0) > matrix["max_video_seconds"]:
+            problems.append(
+                "duration=%ds exceeds the %s limit of %ds%s"
+                % (opts["duration"], label, matrix["max_video_seconds"],
+                   " (Google AI Ultra allows 15s)" if plan == "pro" else "")
+                if matrix["max_video_seconds"] else
+                "video generation is not included in the %s plan" % label)
+        if opts.get("resolution") == "4K" and plan != "ultra":
+            problems.append("4K video needs Google AI Ultra")
+    return problems
+
+
+def _media_fallback(kind, name, cfg, opts, best_plan, edit=False):
+    """Best honest substitute for `best_plan`, or None when there is one
+    no plan connected here can do (e.g. any video on a free account).
+
+    Returns (name, cfg, opts, fallback_report). Nothing is silent: the
+    report names the requested model, the model used, why, and every
+    option that was clamped.
+    """
+    if best_plan is None:
+        return None
+    matrix = PLAN_CAPABILITIES[best_plan]
+    used_name, used_cfg, used = name, cfg, dict(opts)
+    clamped, reasons = {}, []
+    if kind == "image":
+        if PLAN_RANK[best_plan] < PLAN_RANK[cfg.get("required_plan", "free")]:
+            used_name = DEFAULT_IMAGE_MODEL
+            used_cfg = dict(MODELS[used_name])
+            reasons.append("%s needs %s; best connected plan is %s" % (
+                cfg.get("display_name", name),
+                PLAN_LABELS[cfg.get("required_plan", "pro")],
+                PLAN_LABELS[best_plan]))
+        limit = min((used_cfg.get("capabilities") or {}).get("max_images", 4),
+                    matrix["max_images"])
+        if used.get("n", 1) > limit:
+            clamped["n"] = {"requested": used["n"], "used": limit}
+            reasons.append("n clamped %d -> %d (%s limit)"
+                           % (used["n"], limit, PLAN_LABELS[best_plan]))
+            used["n"] = limit
+        allowed = [r for r in (used_cfg.get("capabilities") or {}).get(
+            "resolutions", []) if r in matrix["image_resolutions"]]
+        if used.get("resolution") and used["resolution"] not in allowed:
+            replacement = allowed[-1] if allowed else None
+            clamped["resolution"] = {"requested": used["resolution"],
+                                     "used": replacement}
+            reasons.append("resolution clamped %s -> %s (%s limit)" % (
+                used["resolution"], replacement, PLAN_LABELS[best_plan]))
+            used["resolution"] = replacement
+        if used.get("transparent_background") and not (
+                used_cfg.get("capabilities") or {}).get("transparent_background"):
+            clamped["transparent_background"] = {"requested": True,
+                                                 "used": False}
+            used["transparent_background"] = False
+            reasons.append("transparent background dropped (not offered "
+                           "by %s)" % used_cfg.get("display_name"))
+    else:
+        if not matrix["video"]:
+            return None
+        limit = min(max((cfg.get("capabilities") or {}).get("durations") or [8]),
+                    matrix["max_video_seconds"])
+        if used.get("duration", 8) > limit:
+            clamped["duration"] = {"requested": used["duration"],
+                                   "used": limit}
+            reasons.append("duration clamped %ds -> %ds (%s limit)"
+                           % (used["duration"], limit, PLAN_LABELS[best_plan]))
+            used["duration"] = limit
+        if used.get("resolution") == "4K" and best_plan != "ultra":
+            clamped["resolution"] = {"requested": "4K", "used": "1080p"}
+            reasons.append("resolution clamped 4K -> 1080p (%s limit)"
+                           % PLAN_LABELS[best_plan])
+            used["resolution"] = "1080p"
+    if used_name == name and not clamped:
+        return None
+    return used_name, used_cfg, used, {
+        "requested_model": name,
+        "used_model": used_name,
+        "reason": "; ".join(reasons) or "adjusted to the best connected plan",
+        "clamped": clamped,
+    }
+
+
+def _prepare_media_request(kind, name, cfg, opts, auto_fallback=False,
+                           edit=False):
+    """Decide who may run this generation, before any upstream call.
+
+    Returns (name, cfg, opts, fallback_or_None, account_filter).
+    Eligible accounts are plan-sufficient and unblocked, lowest
+    sufficient plan first (round-robin/LRU/affinity inside the tier);
+    undetected-plan accounts only when no known-capable account exists
+    and plan_try_unknown allows it; the legacy global cookie file when
+    the pool is empty. Refusals are precise: 503 when nothing is
+    connected, 403 "plan_limit" naming the limit and the plan needed.
+    """
+    healthy = _healthy_accounts(load_accounts())
+    if not healthy:
+        _ctx_set(account=None)
+        if load_cookie()[0]:
+            return name, cfg, opts, None, None  # legacy single cookie file
+        need = ("a paid Google AI plan (Pro or Ultra) for video"
+                if kind == "video" else "a signed-in Google account")
+        raise GatewayError(
+            "No healthy Gemini account is connected, so %s generation "
+            "cannot run. Connect one in the dashboard (browser extension "
+            "Import, automatic capture, or manual cookies) — this needs "
+            "%s. If an account is connected but expired or cooling down, "
+            "Renew it first." % (kind, need),
+            status=503, code="no_healthy_account")
+
+    def _route(model_name, model_cfg, options):
+        capability = _capability_for_model(model_name, model_cfg)
+        required = _required_plan_for(model_name, model_cfg, options)
+        states = [_account_can(a, capability, required)[0] for a in healthy]
+        if "known" in states:
+            return (lambda a: _account_can(a, capability, required)[1]
+                    if _account_can(a, capability, required)[0] == "known"
+                    else None)
+        if "unknown" in states and CONFIG.get("plan_try_unknown", True):
+            return (lambda a: 10
+                    if _account_can(a, capability, required)[0] == "unknown"
+                    else None)
+        return None
+
+    account_filter = _route(name, cfg, opts)
+    if account_filter is not None:
+        return name, cfg, opts, None, account_filter
+
+    best = _best_plan(healthy)
+    if auto_fallback:
+        substitute = _media_fallback(kind, name, cfg, opts, best, edit=edit)
+        if substitute is not None:
+            used_name, used_cfg, used_opts, report = substitute
+            account_filter = _route(used_name, used_cfg, used_opts)
+            if account_filter is not None:
+                return used_name, used_cfg, used_opts, report, account_filter
+
+    capability = _capability_for_model(name, cfg)
+    required = _required_plan_for(name, cfg, opts)
+    unknown = [a for a in healthy if _effective_plan(a) == "unknown"]
+    hint = ""
+    if unknown:
+        hint = (" %d connected account(s) have an undetected plan: "
+                "Renew one to re-detect, or set its plan manually in the "
+                "dashboard (Accounts -> Plan) if you know it is %s."
+                % (len(unknown), PLAN_LABELS[required]))
+    blocked_capable = [
+        a for a in healthy if capability in _account_blocks(a)
+        and (_effective_plan(a) == "unknown"
+             or PLAN_RANK[_effective_plan(a)] >= PLAN_RANK[required])]
+    if blocked_capable:
+        raise GatewayError(
+            "Gemini Web recently paywalled %s for every connected "
+            "account that could otherwise run it, so this request was "
+            "not sent again. Renew an account to clear the learned "
+            "block and retry, or connect a %s account.%s"
+            % (cfg.get("display_name", name), PLAN_LABELS[required], hint),
+            status=403, code="capability_blocked")
+    problems = _plan_violations(name, cfg, opts, best) if best else []
+    detail = "; ".join(problems) or (
+        "%s with these options needs %s"
+        % (cfg.get("display_name", name), PLAN_LABELS[required]))
+    raise GatewayError(
+        "%s. Connected accounts: %s. Connect a %s account, lower the "
+        "options, or send \"auto_fallback\": true to use the best model "
+        "and limits your connected plan can do (the substitution is "
+        "always reported, never silent).%s"
+        % (detail, _connected_plans_label(healthy),
+           PLAN_LABELS[required], hint),
+        status=403, code="plan_limit")
+
+
+def _chat_account_filter(cfg):
+    """Account preference for chat: known Pro first for Pro models, then
+    undetected, then everyone else. Never a lockout — a free session
+    still answers a Pro model, Gemini Web just routes it upstream."""
+    if (cfg or {}).get("required_plan") != "pro":
+        return None
+
+    def _tier(account):
+        plan = _effective_plan(account)
+        if plan in PLAN_RANK and PLAN_RANK[plan] >= PLAN_RANK["pro"]:
+            return 0
+        return 1 if plan == "unknown" else 2
+
+    return _tier
+
+
+# -- Learned plan reality ----------------------------------------------------
+
+def _learn_capability_block(account, capability, reason):
+    if not account or not account.get("id"):
+        return
+    fresh = next((a for a in load_accounts() if a["id"] == account["id"]),
+                 account)
+    blocks = dict(fresh.get("capability_blocks") or {})
+    blocks[capability] = {"at": int(time.time()),
+                          "reason": str(reason or "")[:300]}
+    confirmed = dict(fresh.get("capabilities_confirmed") or {})
+    confirmed.pop(capability, None)
+    _update_account(account["id"], capability_blocks=blocks,
+                    capabilities_confirmed=confirmed)
+
+
+def _learn_capability_success(account, capability):
+    """A real gated success confirms the capability for that account
+    (and clears any block). Plain images prove nothing about the plan,
+    so they are not recorded as a confirmation."""
+    if not account or not account.get("id") or capability == "images":
+        return
+    fresh = next((a for a in load_accounts() if a["id"] == account["id"]),
+                 account)
+    confirmed = dict(fresh.get("capabilities_confirmed") or {})
+    confirmed[capability] = int(time.time())
+    blocks = dict(fresh.get("capability_blocks") or {})
+    blocks.pop(capability, None)
+    _update_account(account["id"], capabilities_confirmed=confirmed,
+                    capability_blocks=blocks)
+
+
+# -- Upstream generation -----------------------------------------------------
+
+def _image_generation_prompt(name, cfg, opts, edit=False, input_count=0):
+    display = cfg.get("display_name", name)
+    lines = []
+    if edit:
+        lines.append("Edit the attached image%s using %s."
+                     % ("s" if input_count > 1 else "", display))
+        lines.append("Keep everything the instruction does not mention "
+                     "unchanged.")
+    else:
+        lines.append("Generate an image using %s." % display)
+    lines += ["", opts["prompt"], "", "Requirements:"]
+    lines.append("- Create exactly %d separate image%s."
+                 % (opts["n"], "s" if opts["n"] > 1 else ""))
+    if opts.get("aspect_ratio"):
+        lines.append("- Aspect ratio: %s." % opts["aspect_ratio"])
+    if opts.get("resolution"):
+        lines.append("- Resolution: %s." % opts["resolution"])
+    if opts.get("transparent_background"):
+        lines.append("- Transparent background (PNG with a real alpha "
+                     "channel, no backdrop).")
+    if opts.get("style"):
+        lines.append("- Style: %s." % opts["style"])
+    if opts.get("quality") and opts["quality"] != "auto":
+        lines.append("- Quality: %s." % opts["quality"])
+    lines.append("- Actually generate the image%s now. Do not describe "
+                 "what you would make, do not ask questions, and do not "
+                 "return code, ASCII art or links to existing photos."
+                 % ("s" if opts["n"] > 1 else ""))
+    return "\n".join(lines)
+
+
+def _video_generation_prompt(name, cfg, opts, input_count=0):
+    display = cfg.get("display_name", name)
+    lines = ["Generate a video using %s." % display]
+    if input_count:
+        lines.append("Use the attached image%s as the reference / "
+                     "starting frame." % ("s" if input_count > 1 else ""))
+    lines += ["", opts["prompt"], "", "Requirements:",
+              "- Duration: %d seconds." % opts["duration"]]
+    if opts.get("aspect_ratio"):
+        lines.append("- Aspect ratio: %s." % opts["aspect_ratio"])
+    if opts.get("resolution"):
+        lines.append("- Resolution: %s." % opts["resolution"])
+    lines.append("- Audio: %s." % ("include natural audio"
+                                   if opts.get("audio") else "no audio"))
+    lines.append("- Actually generate the video now. Do not describe a "
+                 "storyboard, do not ask questions, and do not return a "
+                 "still image instead.")
+    return "\n".join(lines)
+
+
+def _media_upstream(prompt, cfg, file_refs=None, timeout=None):
+    """ONE StreamGenerate call for generation; returns the raw body.
+
+    This is the single mockable upstream seam for tests. Deliberately
+    no automatic retries: a retry can spend a second image/video from
+    the account's quota for a request Google may already have accepted.
+    """
+    body = _build_payload(prompt, cfg["mode"], cfg["think"], file_refs,
+                          cfg.get("extra"))
+    resp = _post_stream(body, timeout or CONFIG.get("request_timeout_sec", 180))
+    return resp.read().decode("utf-8", errors="replace")
+
+
+def _unescape_upstream(raw):
+    """Undo JSON escaping at any depth (finished-video URLs are known
+    to arrive double-escaped: \\\\u003d for '=', \\\\u0026 for '&')."""
+    text = raw or ""
+    for _ in range(3):
+        # Double-escaped JSON (\\\\u003d) collapses one level first,
+        # or the decode below would leave a stray backslash in the URL.
+        text = text.replace("\\\\u", "\\u").replace("\\\\/", "\\/")
+        decoded = re.sub(r"\\u([0-9a-fA-F]{4})",
+                         lambda m: chr(int(m.group(1), 16)), text)
+        decoded = decoded.replace("\\/", "/").replace("&amp;", "&")
+        if decoded == text:
+            break
+        text = decoded
+    return text
+
+
+def _is_google_media_host(host):
+    host = (host or "").lower().rstrip(".")
+    return any(host == suffix or host.endswith("." + suffix)
+               for suffix in GOOGLE_MEDIA_HOST_SUFFIXES)
+
+
+def _classify_media_url(url):
+    """'image' / 'video' / None for a URL found in an upstream body."""
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in ("http", "https") or not _is_google_media_host(host):
+        return None
+    path = parsed.path.lower()
+    query = parsed.query.lower()
+    # Placeholders in the reply text and account avatars are not results.
+    if any(marker in path for marker in (
+            "card_content", "image_generation_content",
+            "video_generation_content", "media_generation_content")):
+        return None
+    if host.endswith("googleusercontent.com") and re.search(
+            r"^/a[/-]", path):
+        return None
+    if re.search(r"\.(mp4|webm|mov|m4v)(\b|$)", path + "?" + query) \
+            or "filename=video" in query \
+            or (host.endswith("usercontent.google.com")
+                and path.endswith("/download") and "video" in query):
+        return "video"
+    if host.endswith("usercontent.google.com") and path.endswith("/download"):
+        return "video"  # Gemini's finished-media download endpoint
+    return "image"
+
+
+def _media_url_base_score(url):
+    """(dedup base, size score): the same image at =s256 and =s2048 is
+    one image, and the larger variant wins. No size suffix is treated
+    as the original."""
+    match = re.search(r"=([swh])(\d+)[\w-]*(\?[^#]*)?$", url)
+    if not match:
+        return url, 4096
+    return url[:match.start()] + (match.group(3) or ""), int(match.group(2))
+
+
+def _extract_generated_media(raw, kind):
+    """Media + accompanying text from a FULL StreamGenerate body.
+
+    Scans the whole (unescaped) response instead of one positional
+    slot, because Google moves those slots: generated-image CDN URLs
+    (preferring /gg-dl/ and /gg/ over any web image that wandered in),
+    finished-video download URLs (preferred over thumbnails), inline
+    base64 data URLs, deduped with the largest variant kept.
+    """
+    text = extract_response_text(raw)
+    text = re.sub(
+        r"https?://googleusercontent\.com/\w+_generation_content/\d+\n?",
+        "", text).strip()
+    decoded = _unescape_upstream(raw)
+    found = []
+    for match in re.finditer(r"https?://[^\s\"'\\<>\]\)\},]+", decoded):
+        url = match.group(0).rstrip(".,;:")
+        if _classify_media_url(url) == kind:
+            found.append(url)
+    if kind == "image":
+        generated = [u for u in found if "/gg-dl/" in u or "/gg/" in u]
+        if generated:
+            found = generated
+    else:
+        downloads = [u for u in found
+                     if "usercontent.google.com" in u and "/download" in u]
+        if downloads:
+            found = downloads
+    best, order = {}, []
+    for url in found:
+        base, score = _media_url_base_score(url)
+        if base not in best:
+            best[base] = (score, url)
+            order.append(base)
+        elif score > best[base][0]:
+            best[base] = (score, url)
+    inline, seen = [], set()
+    for match in re.finditer(
+            r"data:(image/[\w.+-]+|video/[\w.+-]+);base64,([A-Za-z0-9+/=]{100,})",
+            decoded):
+        mime, b64 = match.group(1), match.group(2)
+        if not mime.startswith(kind + "/") or b64[:64] in seen:
+            continue
+        seen.add(b64[:64])
+        inline.append({"mime": mime, "b64": b64})
+    return {"urls": [best[b][1] for b in order], "inline": inline,
+            "text": text}
+
+
+_PAYWALL_PATTERNS = (
+    r"upgrade (?:to|for|with)[^.]{0,60}(?:google ai|gemini|ai )?(?:pro|ultra|plus|advanced|paid)",
+    r"(?:requires|needs|only (?:available|for)|available (?:with|to|on))[^.]{0,60}(?:google ai (?:pro|ultra|plus)|gemini advanced|paid (?:plan|subscription)|subscription)",
+    r"not (?:available|included) (?:on|with|in) your (?:current )?(?:plan|subscription|account)",
+    r"(?:subscribe|subscription) (?:to|required|needed)",
+    r"google ai (?:pro|ultra) (?:members|subscribers|plan) only",
+    r"your (?:current )?plan (?:does ?n.t|does not|can.t|cannot) (?:include|support|allow)",
+)
+_QUOTA_PATTERNS = (
+    r"(?:reached|hit|exceeded) your (?:daily |monthly )?(?:limit|quota)",
+    r"limit of generated (?:images|videos)",
+    r"try again (?:tomorrow|later|in \d+)",
+    r"out of (?:credits|generations)",
+)
+
+
+def _media_failure(name, cfg, kind, text, raw=""):
+    """(message, code, is_clear_paywall) for a media-less upstream reply.
+
+    Only a CLEAR paywall is learned as a capability block; quota,
+    refusals, pending video and protocol drift never downgrade an
+    account.
+    """
+    display = cfg.get("display_name", name)
+    lower = (text or "").lower()
+    said = (" Gemini said: \"%s\"" % " ".join(text.split())[:240]) if text else ""
+    if kind == "video" and (
+            "generating your video" in lower or "check back" in lower
+            or "video is being" in lower or "still generating" in lower
+            or "video_gen_chip" in (raw or "")):
+        return (
+            "Gemini accepted the %s request and says the video is still "
+            "generating, but no finished video URL came back in this "
+            "response. Video is asynchronous in Gemini Web: open "
+            "gemini.google.com with this account and the clip may appear "
+            "in the conversation there. The gateway does not guess at "
+            "undocumented polling slots, so it reports this honestly "
+            "instead of inventing a URL.%s" % (display, said),
+            "upstream_pending", False)
+    # Quota first: 'you reached your limit, upgrade for more' is a
+    # limit, not proof the plan lacks the capability.
+    if any(re.search(p, lower) for p in _QUOTA_PATTERNS):
+        return (
+            "This Gemini account has hit its %s generation limit for "
+            "now. Wait for the limit to reset, or connect another "
+            "account and the pool will use it.%s" % (kind, said),
+            "upstream_quota", False)
+    if any(re.search(p, lower) for p in _PAYWALL_PATTERNS):
+        return (
+            "Gemini Web paywalled %s for this account: it needs %s. "
+            "Connect an account on that plan, check the account's plan "
+            "in the dashboard (Renew re-detects; a manual override is "
+            "under Accounts -> Plan), or pick a model your plan can "
+            "use.%s"
+            % (display, PLAN_LABELS[cfg.get("required_plan", "pro")], said),
+            "upstream_paywall", True)
+    if name.startswith("veo"):
+        hint = ("%s lives in Flow and the Gemini API and may not be "
+                "reachable through Gemini Web cookies at all — "
+                "gemini-omni-1.2-flash is the in-app video model. "
+                % display)
+    elif kind == "video":
+        hint = ("Omni video needs a paid Google AI plan (Pro or Ultra) "
+                "on the signed-in account, and generation can also "
+                "finish asynchronously in the web conversation. ")
+    elif name == "nano-banana-pro":
+        hint = "Nano Banana Pro needs a Google AI Pro or Ultra account. "
+    else:
+        hint = ""
+    return (
+        "Gemini Web replied without any %s, so there is nothing honest "
+        "to return. %sLikely causes: the account is signed out or its "
+        "cookies went stale (Renew it in the dashboard), the plan does "
+        "not include this, the prompt was refused, or Google changed "
+        "the web protocol.%s" % (kind, hint, said),
+        "upstream_no_media", False)
+
+
+class _AllowlistRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Redirects may only stay on allowlisted Google media hosts."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parsed = urllib.parse.urlparse(newurl)
+        if parsed.scheme != "https" or not _is_google_media_host(parsed.hostname):
+            raise ValueError("generated-media redirect left the Google "
+                             "media allowlist: %s" % (parsed.hostname or newurl))
+        _assert_public_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _download_generated_media(url, max_bytes=None):
+    """Fetch one generated-media URL for b64_json. Returns (bytes, mime).
+
+    HTTPS + Google media host allowlist + SSRF guard + size cap, and
+    redirects re-checked. Anonymous first; the leased account's cookies
+    are retried only when an allowlisted Google host refuses (generated
+    URLs are sometimes session-bound), never sent anywhere else.
+    """
+    parsed = urllib.parse.urlparse(url or "")
+    if parsed.scheme != "https" or not _is_google_media_host(parsed.hostname):
+        raise ValueError(
+            "Refusing to download generated media from a non-Google "
+            "host: %s (allowed: %s)"
+            % (parsed.hostname or url, ", ".join(GOOGLE_MEDIA_HOST_SUFFIXES)))
+    _assert_public_url(url)
+    limit = max_bytes or CONFIG.get("generated_media_max_bytes",
+                                    GENERATED_MEDIA_MAX_BYTES)
+
+    def _fetch(headers):
+        req = urllib.request.Request(url, headers=headers)
+        opener = _opener(extra_handlers=[_AllowlistRedirectHandler()])
+        with opener.open(req, timeout=60) as resp:
+            mime = (resp.headers.get("Content-Type") or "").split(";")[0] \
+                .strip().lower()
+            chunks, total = [], 0
+            while True:
+                chunk = resp.read(min(1024 * 1024, limit - total + 1))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > limit:
+                    raise GatewayError(
+                        "Generated media is too large to inline as "
+                        "b64_json (%d bytes > %d max); use "
+                        "response_format \"url\" instead." % (total, limit),
+                        status=502, code="media_too_large")
+                chunks.append(chunk)
+            return b"".join(chunks), mime
+
+    headers = {"User-Agent": USER_AGENT, "Referer": GEMINI_ORIGIN + "/"}
+    try:
+        return _fetch(headers)
+    except urllib.error.HTTPError as exc:
+        cookie_str, sapisid = load_cookie()
+        if exc.code not in (401, 403) or not cookie_str:
+            raise GatewayError(
+                "Google refused the generated-media download (HTTP %d). "
+                "Generated URLs can be session-bound or short-lived; "
+                "response_format \"url\" and opening the link promptly "
+                "in the signed-in browser is the reliable path." % exc.code,
+                status=502, code="media_download_failed")
+        headers["Cookie"] = cookie_str
+        if sapisid:
+            headers["Authorization"] = make_sapisidhash(sapisid)
+        try:
+            return _fetch(headers)
+        except Exception as retry_exc:  # noqa: BLE001
+            raise GatewayError(
+                "Google refused the generated-media download even with "
+                "the account session (%s). Generated URLs can be "
+                "session-locked to the browser tab; use response_format "
+                "\"url\" and open the link promptly while signed in."
+                % retry_exc, status=502, code="media_download_failed")
+    except (ValueError, GatewayError):
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise GatewayError("Generated-media download failed: %s" % exc,
+                           status=502, code="media_download_failed")
+
+
+def _run_media_generation(kind, name, cfg, prompt, inputs, account_filter,
+                          timeout=None):
+    """Lease an eligible account, upload inputs, generate ONCE, extract.
+
+    The concurrency slot is held only while the upstream call runs and
+    is always released. A clear paywall is learned per account; a gated
+    success confirms the capability; transient errors count as an
+    ordinary account failure and never change the plan.
+    """
+    account = _acquire_account(account_filter=account_filter)
+    _ctx_set(account=account,
+             account_id=(account or {}).get("id") or "default",
+             model=name)
+    try:
+        refs = _upload_media(inputs) if inputs else None
+        if inputs and len(refs or []) != len(inputs):
+            raise GatewayError(
+                "Could not upload every input image to Gemini Web "
+                "(%d of %d). The account session may be stale — Renew "
+                "it in the dashboard — or a remote image URL could not "
+                "be fetched." % (len(refs or []), len(inputs)),
+                status=502, code="media_upload_failed")
+        try:
+            raw = _media_upstream(prompt, cfg, refs, timeout=timeout)
+        except Exception as exc:  # noqa: BLE001
+            _note_account_result(account, False, error=str(exc))
+            raise GatewayError(
+                "Gemini Web %s request failed: %s. Check the account "
+                "session (Renew it), your connection, and try again."
+                % (kind, exc), status=502, code="upstream_error")
+        try:
+            media = _extract_generated_media(raw, kind)
+        except RuntimeError as exc:  # BardErrorInfo and friends
+            _note_account_result(account, False, error=str(exc))
+            raise GatewayError(
+                "Gemini Web rejected the %s request (%s). The session "
+                "may be stale (Renew the account), the plan may not "
+                "include %s, or Google changed the web protocol."
+                % (kind, exc, cfg.get("display_name", name)),
+                status=502, code="upstream_error")
+        if not media["urls"] and not media["inline"]:
+            message, code, paywall = _media_failure(
+                name, cfg, kind, media["text"], raw)
+            if paywall:
+                _learn_capability_block(
+                    account, _capability_for_model(name, cfg),
+                    media["text"][:200] or message)
+            raise GatewayError(message, status=502, code=code)
+        _note_account_result(account, True,
+                             tokens=estimate_tokens(media["text"]))
+        _learn_capability_success(account, _capability_for_model(name, cfg))
+        return media, account
+    finally:
+        _release_account(account)
+
+
+# -- Video jobs ---------------------------------------------------------------
+# Persisted in data/video_jobs.json (atomic writes, 0600, no cookies, no
+# keys, no input-image bytes — inputs live only in the worker thread).
+# A job that was queued/running when the server stopped is marked failed
+# on the next start with a clear message, never silently re-run: Google
+# may already have spent the generation.
+
+_video_jobs_lock = threading.Lock()
+
+
+def _video_jobs_path():
+    return os.path.join(_data_dir(), "video_jobs.json")
+
+
+def _load_video_jobs():
+    jobs = _json_load(_video_jobs_path(), [])
+    return jobs if isinstance(jobs, list) else []
+
+
+def _prune_video_jobs(jobs):
+    try:
+        days = float(CONFIG.get("video_job_retention_days", 7))
+    except (TypeError, ValueError):
+        days = 7.0
+    if days <= 0:
+        return jobs
+    cutoff = time.time() - days * 86400
+    return [j for j in jobs
+            if j.get("status") in ("queued", "running")
+            or (j.get("updated_at") or 0) >= cutoff]
+
+
+def _save_video_job(job):
+    with _video_jobs_lock:
+        jobs = _prune_video_jobs(_load_video_jobs())
+        jobs = [j for j in jobs if j.get("id") != job["id"]] + [job]
+        _json_save(_video_jobs_path(), jobs)
+    return job
+
+
+def _update_video_job(job_id, **fields):
+    with _video_jobs_lock:
+        jobs = _load_video_jobs()
+        updated = None
+        for job in jobs:
+            if job.get("id") == job_id:
+                job.update(fields)
+                job["updated_at"] = int(time.time())
+                updated = job
+        if updated is not None:
+            _json_save(_video_jobs_path(), _prune_video_jobs(jobs))
+        return updated
+
+
+def _get_video_job(job_id):
+    return next((j for j in _load_video_jobs() if j.get("id") == job_id), None)
+
+
+def _recover_video_jobs():
+    """Startup recovery: interrupted jobs fail clearly, never re-run."""
+    with _video_jobs_lock:
+        jobs = _load_video_jobs()
+        changed = False
+        for job in jobs:
+            if job.get("status") in ("queued", "running"):
+                job.update({
+                    "status": "failed",
+                    "updated_at": int(time.time()),
+                    "error": {"message": "The gateway restarted while this "
+                                         "video job was %s, so it was not "
+                                         "re-run (Google may already have "
+                                         "spent the generation). Check "
+                                         "gemini.google.com, or submit it "
+                                         "again." % job.get("status"),
+                              "code": "server_restarted"},
+                })
+                changed = True
+        if changed:
+            _json_save(_video_jobs_path(), _prune_video_jobs(jobs))
+    return jobs
+
+
+def _public_video_job(job):
+    public = {
+        "id": job["id"], "object": "video.job",
+        "status": job.get("status", "queued"),
+        "model": job.get("model"), "prompt": job.get("prompt", ""),
+        "created_at": job.get("created_at"),
+        "updated_at": job.get("updated_at"),
+        "data": job.get("data") or [],
+        "text": job.get("text") or "",
+        "error": job.get("error"),
+    }
+    if job.get("fallback"):
+        public["fallback"] = job["fallback"]
+    if job.get("options"):
+        public["options"] = job["options"]
+    return public
+
+
+def _execute_video_job(job_id, name, cfg, prompt, inputs, account_filter,
+                       key_id=None, request_user=None):
+    _ctx_set(account=None, account_id=None, model=name, key_id=key_id,
+             request_user=request_user)
+    _update_video_job(job_id, status="running")
+    try:
+        media, _account = _run_media_generation(
+            "video", name, cfg, prompt, inputs, account_filter,
+            timeout=CONFIG.get("video_timeout_sec", 900))
+        data = [{"url": url} for url in media["urls"]]
+        if not data:
+            for item in media["inline"]:
+                if len(item["b64"]) <= 4 * 1024 * 1024:
+                    data.append({"url": "data:%s;base64,%s"
+                                        % (item["mime"], item["b64"])})
+        if not data:
+            raise GatewayError(
+                "Gemini returned video bytes too large to store in a "
+                "job record and no URL; open gemini.google.com with "
+                "this account to download the clip.",
+                status=502, code="upstream_no_media")
+        _update_video_job(job_id, status="succeeded", data=data,
+                          text=media["text"], error=None)
+    except GatewayError as exc:
+        _update_video_job(job_id, status="failed",
+                          error={"message": exc.message, "code": exc.code})
+    except Exception as exc:  # noqa: BLE001 - a job must always terminate
+        _update_video_job(job_id, status="failed",
+                          error={"message": "Video generation failed: %s"
+                                            % exc,
+                                 "code": "upstream_error"})
+
+
+# -- Plan detection ------------------------------------------------------------
+# Best effort and deliberately conservative. No public write-up documents
+# a stable "plan" field in the Gemini Web bootstrap, and a free page is
+# full of "Google AI Pro" upsell copy — so bare marketing text NEVER
+# classifies an account. Only structured evidence counts:
+#   1. a subscription/plan/tier/entitlement KEY whose value names a tier
+#      (upsell/offer/available keys and values excluded);
+#   2. a true boolean subscriber flag (isUltraSubscriber, hasGeminiAdvanced);
+#   3. explicit current-plan phrasing ("your current plan is Google AI Pro").
+# Anything weaker, conflicting, or signed-out is "unknown", which may
+# still attempt everything. Page HTML is parsed in memory and discarded:
+# never stored, never logged.
+
+_PLAN_KEY_RE = re.compile(
+    r"""["']([\w.-]{0,60})["']\s*[:=]\s*["']([^"']{1,80})["']""")
+_PLAN_FLAG_RE = re.compile(
+    r"""["']((?:is|has)[\w.-]{0,50})["']\s*[:=]\s*(?:true|1)\b""",
+    re.IGNORECASE)
+_PLAN_PHRASE_RE = re.compile(
+    r"(?:your current plan|current plan|current subscription|"
+    r"you(?:'re| are) (?:on|subscribed to|a member of)|"
+    r"subscription plan)\s*(?:is|:)?\s*(?:the\s*)?(?:google ai\s*|gemini\s*)?"
+    r"(ultra|pro|plus|advanced|free)\b", re.IGNORECASE)
+_PLAN_KEY_WANTED = re.compile(
+    r"(current|user|account|subscription|entitlement|membership|active|my|ai|gemini|google)"
+    r"[\w.-]*(plan|tier|subscription|product|entitlement)"
+    r"|^(plan|tier|subscription)(type|name|id|level|status|tier)?$",
+    re.IGNORECASE)
+_PLAN_MARKETING = re.compile(
+    r"upsell|upgrade|offer|promo|marketing|available|eligible|target|"
+    r"recommended|compare|pricing|price|trial_offer|campaign",
+    re.IGNORECASE)
+
+
+def _plan_from_token(text):
+    value = re.sub(r"[^a-z]", "", str(text or "").lower())
+    if "ultra" in value:
+        return "ultra"
+    if "plus" in value:
+        return "plus"
+    if "pro" in value or "advanced" in value or "premium" in value:
+        return "pro"
+    if value in ("free", "none", "basic", "freetier", "noplan",
+                 "nosubscription", "standard"):
+        return "free"
+    return None
+
+
+def _detect_plan_from_html(html):
+    """Conservative plan from a signed-in Gemini app page (see above)."""
+    if not html or ("SNlM0e" not in html and "thykhd" not in html):
+        return "unknown"  # signed-out / interstitial page proves nothing
+    text = _unescape_upstream(html)
+    findings = set()
+    for key, value in _PLAN_KEY_RE.findall(text):
+        if _PLAN_MARKETING.search(key) or _PLAN_MARKETING.search(value):
+            continue
+        if not _PLAN_KEY_WANTED.search(key):
+            continue
+        plan = _plan_from_token(value)
+        if plan:
+            findings.add(plan)
+    for key in _PLAN_FLAG_RE.findall(text):
+        if _PLAN_MARKETING.search(key):
+            continue
+        if not re.search(r"subscriber|subscription|plan|tier|member|"
+                         r"advanced|premium|paid|user|account", key,
+                         re.IGNORECASE):
+            continue
+        plan = _plan_from_token(key)
+        if plan:
+            findings.add(plan)
+    for token in _PLAN_PHRASE_RE.findall(text):
+        plan = _plan_from_token(token)
+        if plan:
+            findings.add(plan)
+    if not findings:
+        return "unknown"
+    if "free" in findings and len(findings) > 1:
+        return "unknown"  # conflicting evidence is not evidence
+    return max(findings, key=lambda p: PLAN_RANK[p])
+
+
+def _fetch_account_app_page(account, timeout=15):
+    """The account's signed-in Gemini app page, in memory only.
+
+    The single mockable seam for plan-detection tests. Returns "" on any
+    failure; the HTML is never stored or logged by callers.
+    """
+    cookie_str = (account or {}).get("cookie", "") or ""
+    if not cookie_str and (account or {}).get("cookie_file"):
+        try:
+            with open(account["cookie_file"], "r", encoding="utf-8") as f:
+                cookie_str = f.read().strip()
+        except OSError:
+            return ""
+    if not cookie_str:
+        return ""
+    try:
+        cookie_str, sapisid = _cookie_from_text(cookie_str)
+    except (ValueError, AttributeError):
+        sapisid = None
+    auth_user = (account or {}).get("auth_user")
+    if auth_user is None or str(auth_user) == "":
+        prefix = _account_prefix()
+    else:
+        prefix = "/u/%s" % auth_user
+    headers = {"User-Agent": USER_AGENT, "Cookie": cookie_str}
+    if sapisid:
+        headers["Authorization"] = make_sapisidhash(sapisid)
+    try:
+        req = urllib.request.Request("%s%s/app" % (GEMINI_ORIGIN, prefix),
+                                     headers=headers)
+        with _opener().open(req, timeout=timeout) as resp:
+            return resp.read().decode("utf-8", errors="replace")
+    except Exception as exc:  # noqa: BLE001 - detection must never break auth
+        log("Plan detection fetch failed for %s: %s"
+            % ((account or {}).get("id"), type(exc).__name__))
+        return ""
+
+
+def _detect_account_plan(account, force=False):
+    """Detect + store one account's plan (best effort, never raises).
+
+    A weak/unknown result keeps the last known plan rather than
+    downgrading on missing markers; plan_checked_at always moves so
+    keepalive does not hammer the page. Manual overrides are untouched.
+    """
+    if not account or not account.get("id"):
+        return "unknown"
+    if not CONFIG.get("plan_detection_enabled", True):
+        return account.get("plan_detected") or "unknown"
+    checked = account.get("plan_checked_at") or 0
+    if not force and time.time() - checked < 6 * 3600:
+        return account.get("plan_detected") or "unknown"
+    try:
+        detected = _detect_plan_from_html(_fetch_account_app_page(account))
+    except Exception:  # noqa: BLE001
+        detected = "unknown"
+    previous = account.get("plan_detected") or "unknown"
+    stored = detected if detected != "unknown" else previous
+    _update_account(account["id"], plan_detected=stored,
+                    plan_checked_at=int(time.time()))
+    return stored
+
+
+def _detect_plan_soon(account_id):
+    """Background plan detection after capture / import / manual add, so
+    connecting an account never waits on (or fails because of) it."""
+    if not CONFIG.get("plan_detection_enabled", True):
+        return None
+
+    def _run():
+        account = next((a for a in load_accounts()
+                        if a["id"] == account_id), None)
+        if account:
+            _detect_account_plan(account, force=True)
+
+    thread = threading.Thread(target=_run, daemon=True,
+                              name="plan-detect-%s" % account_id)
+    thread.start()
+    return thread
 
 
 # ---------------------------------------------------------------------------
@@ -2004,22 +3806,47 @@ def _gateway_base_url():
     return "http://%s:%d/v1" % (_display_host(), CONFIG.get("port"))
 
 
-def _model_object(name, cfg):
-    return {
+def _model_object(name, cfg, accounts=None):
+    """One /v1/models entry. supports_image/video mean INPUT support;
+    kind + capabilities describe generation. available/lock_reason are
+    computed from the healthy connected accounts (null = cannot know,
+    never locked on a guess)."""
+    kind = cfg.get("kind", "chat")
+    caps = cfg.get("capabilities") or {}
+    available, lock_reason = _model_availability(name, cfg, accounts)
+    if kind == "chat":
+        supports = {"supports_image": True, "supports_video": True,
+                    "supports_files": True, "supports_pdf": True,
+                    "supports_audio": True}
+    elif kind == "image":
+        supports = {"supports_image": bool(caps.get("edit")),
+                    "supports_video": False, "supports_files": False,
+                    "supports_pdf": False, "supports_audio": False}
+    else:
+        supports = {"supports_image": bool(caps.get("image_input")),
+                    "supports_video": bool(caps.get("edit")),
+                    "supports_files": False, "supports_pdf": False,
+                    "supports_audio": False}
+    entry = {
         "id": name,
         "object": "model",
         "created": 1765400000,
         "owned_by": "google",
         "description": cfg["desc"],
-        "context_window": cfg["context_window"],
-        "max_output_tokens": cfg["max_output_tokens"],
-        "supports_image": True,
-        "supports_video": True,
-        "supports_files": True,
-        "supports_pdf": True,
-        "supports_audio": True,
+        "context_window": cfg.get("context_window"),
+        "max_output_tokens": cfg.get("max_output_tokens"),
+        "kind": kind,
+        "display_name": cfg.get("display_name", name),
+        "default_for": cfg.get("default_for"),
+        "capabilities": dict(caps),
+        "required_plan": cfg.get("required_plan", "free"),
+        "plan_limits": _model_plan_limits(name, cfg),
+        "available": available,
+        "lock_reason": lock_reason,
         "base_url": _gateway_base_url(),
     }
+    entry.update(supports)
+    return entry
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -2132,11 +3959,11 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return True
 
-    def _acquire_for_request(self):
+    def _acquire_for_request(self, account_filter=None):
         """Take an account concurrency slot for this HTTP request. The
         do_* finally block always releases it, so streaming returns,
         errors and client disconnects can never leak a slot."""
-        account = _acquire_account()
+        account = _acquire_account(account_filter=account_filter)
         self._held_account = account
         _ctx_set(account=account,
                  account_id=(account or {}).get("id") or "default")
@@ -2327,6 +4154,11 @@ class Handler(BaseHTTPRequestHandler):
                         "GET /openapi.json",
                         "GET /v1/skills",
                         "POST /v1/skills/{name}",
+                        "POST /v1/images/generations",
+                        "POST /v1/images/edits",
+                        "POST /v1/videos/generations",
+                        "GET /v1/videos/{id}",
+                        "GET /v1/plan",
                     ],
                 })
             if path.startswith("/v1") and not self._authorized():
@@ -2339,11 +4171,18 @@ class Handler(BaseHTTPRequestHandler):
                      "parameters": s.get("parameters") or _SKILL_DEFAULT_PARAMS}
                     for s in sorted(_enabled_skills().values(),
                                     key=lambda s: s["name"])]})
+            if path == "/v1/plan":
+                return self._handle_plan()
+            if path.startswith("/v1/videos/"):
+                return self._handle_video_get(
+                    urllib.parse.unquote(path[len("/v1/videos/"):]).strip("/"))
             if path == "/v1/models":
                 allowed = (self._key_record or {}).get("allowed_models") or []
+                healthy = _healthy_accounts(load_accounts())
                 return self._send_json({
                     "object": "list",
-                    "data": [_model_object(n, c) for n, c in MODELS.items()
+                    "data": [_model_object(n, c, healthy)
+                             for n, c in MODELS.items()
                              if not allowed or n in allowed],
                 })
             if path.startswith("/v1/models/"):
@@ -2357,11 +4196,20 @@ class Handler(BaseHTTPRequestHandler):
                     "models": [
                         {
                             "name": "models/%s" % n,
-                            "displayName": n,
+                            "displayName": c.get("display_name", n),
                             "description": c["desc"],
-                            "inputTokenLimit": c["context_window"],
-                            "outputTokenLimit": c["max_output_tokens"],
-                            "supportedGenerationMethods": ["generateContent", "streamGenerateContent"],
+                            "kind": c.get("kind", "chat"),
+                            "inputTokenLimit": c.get("context_window"),
+                            "outputTokenLimit": c.get("max_output_tokens"),
+                            # Generation models are listed too, with the
+                            # method they actually serve on this gateway
+                            # (POST /v1/images/* or /v1/videos/*), never
+                            # dressed up as generateContent.
+                            "supportedGenerationMethods": (
+                                ["generateContent", "streamGenerateContent"]
+                                if c.get("kind", "chat") == "chat" else
+                                ["generateImages"] if c.get("kind") == "image"
+                                else ["generateVideos"]),
                         }
                         for n, c in MODELS.items()
                     ]
@@ -2396,6 +4244,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._handle_chat()
             if path == "/v1/responses":
                 return self._handle_responses()
+            if path == "/v1/images/generations":
+                return self._handle_images(edit=False)
+            if path == "/v1/images/edits":
+                return self._handle_images(edit=True)
+            if path in ("/v1/videos/generations", "/v1/videos"):
+                return self._handle_videos_create()
             if path.startswith("/v1beta/models/") and (
                 path.endswith(":generateContent") or path.endswith(":streamGenerateContent")
             ):
@@ -2562,6 +4416,10 @@ class Handler(BaseHTTPRequestHandler):
                 "active_requests": sum(_account_active.values()),
                 "active_by_account": dict(_account_active),
                 "skills": len(_enabled_skills()),
+                "plans": _plan_counts(_healthy_accounts(accounts)),
+                "best_plan": _best_plan(_healthy_accounts(accounts)),
+                "models": {kind: len(_models_of_kind(kind))
+                           for kind in ("chat", "image", "video")},
                 "uptime_sec": round(time.time() - _STARTED_AT, 1),
             })
         if path == "/admin/stats":
@@ -2639,9 +4497,11 @@ class Handler(BaseHTTPRequestHandler):
 
         * Extension mode: the JSON body contains a non-empty "cookie"
           string (posted by the browser extension). It is parsed,
-          checked for all six required cookies, validated with the same
-          lightweight check capture_cookies.py uses, de-duplicated by
-          SAPISID, and added to the pool. No local browser is touched.
+          checked for the two CORE cookies (__Secure-1PSID + SAPISID;
+          modern Google sessions often have no SID/HSID/APISID at all),
+          validated with the same lightweight check capture_cookies.py
+          uses, de-duplicated by SAPISID (or a __Secure-1PSID hash),
+          and added to the pool. No local browser is touched.
         * Local mode: no "cookie" field — runs capture_cookies on the
           machine the server runs on, picks the best complete set
           (validated first), and adds it to the account pool.
@@ -2660,20 +4520,29 @@ class Handler(BaseHTTPRequestHandler):
         results = capture_cookies.capture_all(validate=validate)
         complete = [r for r in results if r.get("cookie")]
         if not complete:
+            seen = "; ".join(
+                "%s/%s found: %s" % (r.get("browser"), r.get("profile"),
+                                     ", ".join(r.get("found") or []) or "none")
+                for r in results[:4])
             return self._send_error_json(
-                "No complete Gemini cookie set found in any browser profile "
-                "on this machine", 422, "capture_failed")
+                "No usable Gemini session found in any browser profile on "
+                "this machine. Only two cookies are required "
+                "(__Secure-1PSID and SAPISID) — sign in at "
+                "gemini.google.com in Chrome, Edge or Brave, then try "
+                "again.%s" % ((" Cookie names seen (never values): " + seen)
+                              if seen else ""),
+                422, "capture_failed")
         complete.sort(key=lambda r: (r.get("validated") is not True,
                                      r.get("validated") is None))
         best = complete[0]
         cookie = best["cookie"]
-        # De-duplicate: same SAPISID already in the pool?
-        sapisid = capture_cookies.parse_cookie_string(cookie).get("SAPISID", "")
-        if sapisid:
+        # De-duplicate: same session identity already in the pool?
+        identity = capture_cookies.cookie_identity(cookie)
+        if identity:
             for account in load_accounts():
-                existing = capture_cookies.parse_cookie_string(
-                    account.get("cookie", "") or "").get("SAPISID", "")
-                if existing and existing == sapisid:
+                existing = capture_cookies.cookie_identity(
+                    account.get("cookie", "") or "")
+                if existing and existing == identity:
                     return self._send_json({
                         "account": _public_account(account),
                         "already_exists": True,
@@ -2686,6 +4555,7 @@ class Handler(BaseHTTPRequestHandler):
                     }, status=200)
         label = label_override or "%s (%s)" % (best["browser"], best["profile"])
         account = add_account(label, cookie=cookie)
+        _detect_plan_soon(account["id"])
         _audit("account.capture", account_id=account["id"],
                browser=best["browser"], profile=best["profile"], source="local")
         log("Captured cookies automatically from %s / %s (validated=%s)"
@@ -2705,16 +4575,25 @@ class Handler(BaseHTTPRequestHandler):
         """Extension mode for POST /admin/capture-cookies.
 
         The extension POSTs {"cookie": "SID=...; ...", "label": "...",
-        "source": "extension"}. All six cookies are required; the set
-        is validated (when enabled) with capture_cookies'
-        validate_cookie_string and de-duplicated by SAPISID.
+        "source": "extension"}. Only the two CORE cookies are required
+        (__Secure-1PSID + SAPISID): modern Google/Brave sessions often
+        have no SID/HSID/APISID at all, and live validation — not a
+        cookie checklist — decides whether the session works. The set
+        is canonicalised to known session cookies, validated (when
+        enabled), and de-duplicated by SAPISID / __Secure-1PSID hash.
         """
         pairs = capture_cookies.parse_cookie_string(cookie)
-        missing = [n for n in capture_cookies.REQUIRED_COOKIES if not pairs.get(n)]
+        missing = [n for n in capture_cookies.CORE_COOKIES if not pairs.get(n)]
+        found_names = [n for n in capture_cookies.SESSION_COOKIES
+                       if pairs.get(n)]
         if missing:
             return self._send_error_json(
-                "Incomplete cookie set — missing: %s" % ", ".join(missing),
+                "Core Gemini cookies missing: %s (found: %s). Only "
+                "__Secure-1PSID and SAPISID are required — open "
+                "gemini.google.com, sign in, then try Import again."
+                % (", ".join(missing), ", ".join(found_names) or "none"),
                 400, "incomplete_cookies")
+        cookie = capture_cookies.build_cookie_string(pairs)
         label = (body.get("label") or "").strip() or "Extension"
         validate = bool(body.get("validate", True))
         validated, detail = None, "validation skipped"
@@ -2722,14 +4601,17 @@ class Handler(BaseHTTPRequestHandler):
             validated, detail = capture_cookies.validate_cookie_string(cookie)
             if validated is False:
                 return self._send_error_json(
-                    "Cookie validation failed: %s" % detail,
+                    "Gemini did not accept this session: %s. Cookie "
+                    "names sent (never values): %s. Sign out and back "
+                    "in at gemini.google.com in this browser, then "
+                    "Import again." % (detail, ", ".join(found_names)),
                     422, "cookie_invalid")
-        sapisid = pairs.get("SAPISID", "")
-        if sapisid:
+        identity = capture_cookies.cookie_identity(cookie)
+        if identity:
             for account in load_accounts():
-                existing = capture_cookies.parse_cookie_string(
-                    account.get("cookie", "") or "").get("SAPISID", "")
-                if existing and existing == sapisid:
+                existing = capture_cookies.cookie_identity(
+                    account.get("cookie", "") or "")
+                if existing and existing == identity:
                     public = _public_account(account)
                     return self._send_json({
                         "ok": True,
@@ -2741,6 +4623,7 @@ class Handler(BaseHTTPRequestHandler):
                         "account": public,
                     }, status=200)
         account = add_account(label, cookie=cookie)
+        _detect_plan_soon(account["id"])
         _audit("account.capture", account_id=account["id"], source="extension")
         log("Captured cookies from browser extension (validated=%s)" % validated)
         return self._send_json({
@@ -2763,7 +4646,14 @@ class Handler(BaseHTTPRequestHandler):
             if not cookie and not cookie_file:
                 return self._send_error_json(
                     "Provide a cookie string or a cookie_file path", 400, "invalid_request")
-            return self._send_json(add_account(label, cookie, cookie_file, auth_user), status=201)
+            if cookie:
+                problem = _bulk_import_error(cookie)
+                if problem:
+                    return self._send_error_json(problem, 400,
+                                                 "incomplete_cookies")
+            account = add_account(label, cookie, cookie_file, auth_user)
+            _detect_plan_soon(account["id"])
+            return self._send_json(account, status=201)
         if path == "/admin/accounts/import":
             if isinstance(body.get("text"), str):
                 created, errors = [], []
@@ -2781,7 +4671,9 @@ class Handler(BaseHTTPRequestHandler):
                         errors.append({"line": lineno, "error": problem})
                         continue
                     try:
-                        created.append(add_account(label, cookie))
+                        account = add_account(label, cookie)
+                        _detect_plan_soon(account["id"])
+                        created.append(account)
                     except Exception as exc:  # noqa: BLE001
                         errors.append({"line": lineno, "error": str(exc)})
                 _audit("account.import", created=len(created), errors=len(errors),
@@ -2791,12 +4683,19 @@ class Handler(BaseHTTPRequestHandler):
             created, errors = [], []
             for entry in entries:
                 try:
-                    created.append(add_account(
+                    if entry.get("cookie"):
+                        problem = _bulk_import_error(entry["cookie"])
+                        if problem:
+                            errors.append(problem)
+                            continue
+                    account = add_account(
                         entry.get("label", ""),
                         entry.get("cookie", "") or "",
                         entry.get("cookie_file"),
                         entry.get("auth_user"),
-                    ))
+                    )
+                    _detect_plan_soon(account["id"])
+                    created.append(account)
                 except Exception as exc:  # noqa: BLE001
                     errors.append(str(exc))
             _audit("account.import", created=len(created), errors=len(errors),
@@ -2844,7 +4743,11 @@ class Handler(BaseHTTPRequestHandler):
             # counters. A failed check marks the account expired (it is
             # then not leased); an inconclusive check clears the
             # cooldown but leaves the status alone.
-            validated, _detail = _validate_account_cookies(account)
+            validated, _detail = _validate_account_cookies(
+                account, force_plan=True)
+            # Renew is the operator saying "look again": learned
+            # paywall blocks are cleared and the plan re-detected.
+            _update_account(account_id, capability_blocks={})
             if validated is not False:
                 _update_account(account_id, failures=0, cooldown_until=None)
                 if validated is True:
@@ -2888,6 +4791,27 @@ class Handler(BaseHTTPRequestHandler):
                            "enabled": bool(skill.get("enabled", True))}
             _audit("skill.toggle", skill=skill_name, enabled=updated["enabled"])
             return self._send_json(updated)
+        if path.startswith("/admin/accounts/") and path.endswith("/plan"):
+            if method != "PATCH":
+                return self._send_error_json("Not found: %s" % path, 404,
+                                             "not_found")
+            account_id = path[len("/admin/accounts/"):-len("/plan")].strip("/")
+            body = self._parse_body()
+            override = str(body.get("plan_override") or "").strip().lower()
+            if override not in ("auto", "free", "plus", "pro", "ultra"):
+                return self._send_error_json(
+                    "plan_override must be auto, free, plus, pro or ultra",
+                    400, "invalid_request")
+            # A manual change also clears learned paywall blocks: the
+            # operator knows something detection did not.
+            account = _update_account(account_id, plan_override=override,
+                                      capability_blocks={})
+            if not account:
+                return self._send_error_json("Account not found", 404,
+                                             "not_found")
+            _audit("account.plan", account_id=account_id,
+                   plan_override=override)
+            return self._send_json(_public_account(account))
         if path.startswith("/admin/accounts/"):
             account_id = path[len("/admin/accounts/"):]
             if method == "DELETE":
@@ -2919,6 +4843,189 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_error_json("Key not found", 404, "not_found")
             return self._send_json(updated)
         return self._send_error_json("Not found: %s" % path, 404, "not_found")
+
+    # -- Image / video generation ------------------------------------------
+    def _handle_plan(self):
+        """GET /v1/plan: what the connected accounts can do, for clients
+        that are not admin-authed (the web chat clamps its options with
+        this). Counts and limits only — no account ids, no secrets."""
+        accounts = load_accounts()
+        healthy = _healthy_accounts(accounts)
+        best = _best_plan(healthy)
+        # Limits follow the best KNOWN plan; with only undetected plans
+        # they stay permissive (attempts allowed, upstream decides),
+        # and with nothing connected they are the free shape.
+        basis = best or ("unknown" if healthy else "free")
+        matrix = PLAN_CAPABILITIES[basis]
+        caps = [_account_capabilities(a) for a in healthy]
+        return self._send_json({
+            "best_plan": best,
+            "best_plan_label": PLAN_LABELS[best] if best else None,
+            "plans": _plan_counts(healthy),
+            "accounts_total": len(accounts),
+            "accounts_healthy": len(healthy),
+            "limits": {
+                "max_images": max([c["max_images"] for c in caps],
+                                  default=matrix["max_images"]),
+                "max_video_seconds": max(
+                    [c["max_video_seconds"] for c in caps],
+                    default=matrix["max_video_seconds"]),
+                "image_resolutions": list(matrix["image_resolutions"]),
+                "video": any(c["video"] for c in caps) if caps
+                         else bool(matrix["video"]),
+                "nano_banana_pro": any(c["nano_banana_pro"] for c in caps)
+                                   if caps else bool(matrix["nano_banana_pro"]),
+                "pro_chat": any(c["pro_chat"] for c in caps) if caps
+                            else bool(matrix["pro_chat"]),
+            },
+            "notes": (matrix["notes"] if healthy else
+                      "No Gemini account is connected yet. Connect one in "
+                      "the dashboard; its plan is detected automatically "
+                      "where possible, and undetected accounts may still "
+                      "attempt models while Gemini Web decides."),
+        })
+
+    def _media_body(self):
+        """(body dict, multipart image files) for a generation POST."""
+        content_type = self.headers.get("Content-Type", "")
+        if content_type.lower().startswith("multipart/form-data"):
+            fields, parts = _parse_multipart(self._read_body(), content_type)
+            files = [(filename, mime, data)
+                     for field, filename, mime, data in parts
+                     if field in ("image", "image[]", "images", "images[]")]
+            return fields, files
+        return self._parse_body(), []
+
+    def _handle_images(self, edit=False):
+        body, files = self._media_body()
+        name, cfg = _resolve_media_model(body.get("model"), "image")
+        if edit and not (cfg.get("capabilities") or {}).get("edit"):
+            raise ValueError(
+                "%s is generation-only and cannot edit images; use "
+                "nano-banana-3 for edits." % cfg.get("display_name", name))
+        _ctx_set(request_user=body.get("user"), model=name)
+        if not self._model_allowed(name):
+            return
+        opts = _validate_image_opts(body, cfg)
+        inputs = _media_input_images(body, files) if (edit or files) else []
+        if edit and not inputs:
+            raise ValueError(
+                "image edits need at least one input image: \"image\" or "
+                "\"images\" (URL or data URL) in JSON, or an \"image\" "
+                "file part in multipart/form-data")
+        auto_fallback = _opt_bool(body.get("auto_fallback"),
+                                  bool(CONFIG.get("auto_fallback", False)))
+        name, cfg, opts, fallback, account_filter = _prepare_media_request(
+            "image", name, cfg, opts, auto_fallback=auto_fallback, edit=edit)
+        if fallback and not self._model_allowed(name):
+            return
+        _ctx_set(model=name)
+        prompt = _image_generation_prompt(name, cfg, opts, edit=edit,
+                                          input_count=len(inputs))
+        media, _account = _run_media_generation(
+            "image", name, cfg, prompt, inputs, account_filter,
+            timeout=CONFIG.get("image_timeout_sec", 300))
+        # One upstream call, whatever it actually made: fewer than n is
+        # reported as-is (with a note), never padded or silently retried
+        # at the cost of more quota.
+        items = []
+        for url in media["urls"][:opts["n"]]:
+            if opts["response_format"] == "b64_json":
+                data, _mime = _download_generated_media(url)
+                items.append({"b64_json": base64.b64encode(data).decode()})
+            else:
+                items.append({"url": url})
+        for item in media["inline"]:
+            if len(items) >= opts["n"]:
+                break
+            if opts["response_format"] == "b64_json":
+                items.append({"b64_json": item["b64"]})
+            else:
+                items.append({"url": "data:%s;base64,%s"
+                                     % (item["mime"], item["b64"])})
+        response = {"created": int(time.time()), "model": name,
+                    "data": items, "text": media["text"]}
+        if fallback:
+            response["fallback"] = fallback
+        if len(items) < opts["n"]:
+            response["note"] = (
+                "Gemini returned %d image(s) of the %d requested; the "
+                "gateway returns what actually came back instead of "
+                "spending more of the account's quota on silent retries."
+                % (len(items), opts["n"]))
+        return self._send_json(response)
+
+    def _handle_videos_create(self):
+        body, files = self._media_body()
+        name, cfg = _resolve_media_model(body.get("model"), "video")
+        _ctx_set(request_user=body.get("user"), model=name)
+        if not self._model_allowed(name):
+            return
+        opts = _validate_video_opts(body, cfg)
+        inputs = _media_input_images(
+            body, files, keys=("image", "images", "reference_images"))
+        if inputs and not (cfg.get("capabilities") or {}).get("image_input"):
+            raise ValueError("%s does not take image inputs"
+                             % cfg.get("display_name", name))
+        auto_fallback = _opt_bool(body.get("auto_fallback"),
+                                  bool(CONFIG.get("auto_fallback", False)))
+        # Plan / account problems are answered NOW (403/503), not hidden
+        # inside a job that was never going to run.
+        name, cfg, opts, fallback, account_filter = _prepare_media_request(
+            "video", name, cfg, opts, auto_fallback=auto_fallback)
+        if fallback and not self._model_allowed(name):
+            return
+        _ctx_set(model=name)
+        now = int(time.time())
+        job = {
+            "id": "vid_%s" % uuid.uuid4().hex[:24],
+            "status": "queued", "model": name,
+            "prompt": opts["prompt"],
+            "options": {k: opts[k] for k in
+                        ("duration", "aspect_ratio", "resolution", "audio")},
+            "created_at": now, "updated_at": now,
+            "data": [], "text": "", "error": None,
+            "fallback": fallback,
+        }
+        _save_video_job(job)
+        prompt = _video_generation_prompt(name, cfg, opts,
+                                          input_count=len(inputs))
+        worker = threading.Thread(
+            target=_execute_video_job,
+            args=(job["id"], name, cfg, prompt, inputs, account_filter),
+            kwargs={"key_id": getattr(self, "_key_id", None),
+                    "request_user": body.get("user")},
+            daemon=True, name="video-%s" % job["id"])
+        worker.start()
+        if not _opt_bool(body.get("wait"), False):
+            return self._send_json(_public_video_job(
+                _get_video_job(job["id"]) or job), status=202)
+        wait_timeout = _opt_int(body, "wait_timeout", None)
+        if wait_timeout is None:
+            wait_timeout = int(CONFIG.get("video_timeout_sec", 900))
+        wait_timeout = max(1, min(wait_timeout, 1800))
+        deadline = time.time() + wait_timeout
+        while time.time() < deadline:
+            current = _get_video_job(job["id"]) or job
+            if current.get("status") in ("succeeded", "failed"):
+                return self._send_json(_public_video_job(current))
+            time.sleep(0.25)
+        current = _public_video_job(_get_video_job(job["id"]) or job)
+        current["note"] = ("Still %s after waiting %ds; poll "
+                           "GET /v1/videos/%s."
+                           % (current["status"], wait_timeout, job["id"]))
+        return self._send_json(current)
+
+    def _handle_video_get(self, job_id):
+        job = _get_video_job(job_id)
+        if job is None:
+            return self._send_error_json(
+                "Video job not found: %s (jobs are kept for %s day(s); "
+                "any valid API key on this local gateway can read a job)"
+                % (job_id, CONFIG.get("video_job_retention_days", 7)),
+                404, "not_found")
+        _ctx_set(model=job.get("model"))
+        return self._send_json(_public_video_job(job))
 
     # -- OpenAI chat completions -------------------------------------------
     def _handle_chat(self):
@@ -2967,6 +5074,7 @@ class Handler(BaseHTTPRequestHandler):
         name, cfg, err = resolve_model(model)
         if err:
             return self._send_error_json(err, 400, "invalid_model")
+        _ensure_chat_model(name, cfg)
 
         # Skills active on this request: run the tool loop buffered
         # (no partial streaming), then stream the final answer.
@@ -3014,7 +5122,7 @@ class Handler(BaseHTTPRequestHandler):
         prompt, media = messages_to_prompt(messages, tools, tool_choice)
         prompt_tokens = _check_context(prompt, cfg)
         _ctx_set(model=name)
-        account = self._acquire_for_request()
+        account = self._acquire_for_request(_chat_account_filter(cfg))
         file_refs = _upload_media(media) if media else None
         completion_id = "chatcmpl-%s" % uuid.uuid4().hex[:24]
         created = int(time.time())
@@ -3229,12 +5337,13 @@ class Handler(BaseHTTPRequestHandler):
         name, cfg, err = resolve_model(model)
         if err:
             return self._send_error_json(err, 400, "invalid_model")
+        _ensure_chat_model(name, cfg)
         if not self._model_allowed(model):
             return
         prompt, media = google_contents_to_prompt(body)
         prompt_tokens = _check_context(prompt, cfg)
         _ctx_set(model=name)
-        account = self._acquire_for_request()
+        account = self._acquire_for_request(_chat_account_filter(cfg))
         file_refs = _upload_media(media) if media else None
         generation_config = body.get("generationConfig", {}) or {}
         max_tokens = generation_config.get("maxOutputTokens")
@@ -3385,6 +5494,7 @@ def main(argv=None):
     _data_dir()
     _ensure_admin_key()
     load_skills()
+    _recover_video_jobs()
     _start_keepalive_thread()
     prune_request_log()
     accounts = load_accounts()
@@ -3432,7 +5542,7 @@ def main(argv=None):
 # and client IP, and pruned after request_log_retention_days.
 # ---------------------------------------------------------------------------
 
-_data_lock = threading.Lock()
+_data_lock = threading.RLock()
 _audit_lock = threading.Lock()
 
 
@@ -3664,6 +5774,14 @@ def _public_account(account):
         "last_checked": account.get("last_checked"),
         "created_at": account.get("created_at"),
         "active_requests": _account_active.get(account["id"], 0),
+        "plan": _effective_plan(account),
+        "plan_detected": account.get("plan_detected") or "unknown",
+        "plan_source": _plan_source(account),
+        "plan_checked_at": account.get("plan_checked_at"),
+        "plan_override": account.get("plan_override") or "auto",
+        "capabilities": _account_capabilities(account),
+        "capability_blocks": _account_blocks(account),
+        "capabilities_confirmed": account.get("capabilities_confirmed") or {},
     }
 
 
@@ -3684,12 +5802,18 @@ def _bulk_import_error(cookie):
         return "empty cookie string"
     if capture_cookies is not None:
         pairs = capture_cookies.parse_cookie_string(cookie)
-        missing = [n for n in capture_cookies.REQUIRED_COOKIES
+        missing = [n for n in capture_cookies.CORE_COOKIES
                    if not pairs.get(n)]
         if missing:
-            return "incomplete cookie set — missing: %s" % ", ".join(missing)
-    elif "SAPISID=" not in cookie:
-        return "cookie string does not look like a Gemini cookie set"
+            found = [n for n in capture_cookies.SESSION_COOKIES
+                     if pairs.get(n)]
+            return ("core Gemini cookies missing: %s (found: %s). Only "
+                    "__Secure-1PSID and SAPISID are required; modern "
+                    "Google sessions often have no SID/HSID/APISID."
+                    % (", ".join(missing), ", ".join(found) or "none"))
+    elif "SAPISID=" not in cookie or "__Secure-1PSID=" not in cookie:
+        return ("cookie string needs the core Gemini cookies "
+                "__Secure-1PSID and SAPISID")
     return None
 
 
@@ -3713,6 +5837,11 @@ def add_account(label, cookie="", cookie_file=None, auth_user=None):
         "cooldown_until": None,
         "last_checked": None,
         "created_at": int(time.time()),
+        "plan_detected": "unknown",
+        "plan_checked_at": None,
+        "plan_override": "auto",
+        "capability_blocks": {},
+        "capabilities_confirmed": {},
     }
     accounts.append(account)
     save_accounts(accounts)
@@ -3721,12 +5850,13 @@ def add_account(label, cookie="", cookie_file=None, auth_user=None):
 
 
 def _update_account(account_id, **fields):
-    accounts = load_accounts()
-    for account in accounts:
-        if account["id"] == account_id:
-            account.update(fields)
-            save_accounts(accounts)
-            return account
+    with _data_lock:  # read-modify-write must be atomic (plan threads)
+        accounts = load_accounts()
+        for account in accounts:
+            if account["id"] == account_id:
+                account.update(fields)
+                save_accounts(accounts)
+                return account
     return None
 
 
@@ -3822,7 +5952,7 @@ def lease_account():
     return next((a for a in load_accounts() if a["id"] == chosen["id"]), chosen)
 
 
-def _acquire_account(timeout=None):
+def _acquire_account(timeout=None, account_filter=None):
     """Lease a healthy account AND a per-account concurrency slot.
 
     When every healthy account already runs account_max_concurrency
@@ -3830,6 +5960,12 @@ def _acquire_account(timeout=None):
     then raise a clear 503 GatewayError rather than piling onto an
     account. Returns None in legacy/no-healthy-account mode (no slot).
     Every non-None return MUST be paired with _release_account().
+
+    `account_filter` (plan-aware routing) maps an account to a tier
+    number — lower is preferred, None means ineligible. Tiers are tried
+    in order, with the configured round-robin/LRU/affinity strategy
+    preserved inside each tier, and a busy preferred tier falls through
+    to the next instead of queueing behind it.
     """
     if timeout is None:
         try:
@@ -3842,7 +5978,28 @@ def _acquire_account(timeout=None):
             healthy = _healthy_accounts(load_accounts())
             if not healthy:
                 return None
-            chosen = _pick_account(healthy, _busy_account_ids())
+            if account_filter is None:
+                chosen = _pick_account(healthy, _busy_account_ids())
+            else:
+                tiers = {}
+                for candidate in healthy:
+                    tier = account_filter(candidate)
+                    if tier is not None:
+                        tiers.setdefault(tier, []).append(candidate)
+                if not tiers:
+                    raise GatewayError(
+                        "No connected Gemini account is eligible for "
+                        "this request right now (plan, learned paywall "
+                        "block, cooldown or expiry). Check Accounts in "
+                        "the dashboard, Renew an account, or set its "
+                        "plan manually.",
+                        status=503, code="no_eligible_account")
+                healthy = [a for tier in sorted(tiers) for a in tiers[tier]]
+                chosen = None
+                for tier in sorted(tiers):
+                    chosen = _pick_account(tiers[tier], _busy_account_ids())
+                    if chosen is not None:
+                        break
             if chosen is not None:
                 _account_active[chosen["id"]] = _account_active.get(chosen["id"], 0) + 1
                 break
@@ -3896,7 +6053,7 @@ def _note_account_result(account, success, tokens=0, error=""):
     _update_account(account["id"], **fields)
 
 
-def _validate_account_cookies(account):
+def _validate_account_cookies(account, force_plan=False):
     """Live re-validation of one account's cookies.
 
     Uses the lightweight check from capture_cookies.py and updates the
@@ -3922,6 +6079,12 @@ def _validate_account_cookies(account):
         fields.update({"status": "expired",
                        "last_error": (detail or "validation failed")[:200]})
     _update_account(account["id"], **fields)
+    if validated is True:
+        # The session just proved itself signed in: the one moment plan
+        # detection can read anything trustworthy. Best effort only.
+        fresh = next((a for a in load_accounts()
+                      if a["id"] == account["id"]), account)
+        _detect_account_plan(fresh, force=force_plan)
     return validated, detail
 
 
@@ -4399,7 +6562,10 @@ def _validate_config_patch(body, allowed):
                 raise ValueError("cors_origins must be a list of origins")
         if key == "update_check_repo" and not re.match(r"^[\w.-]+/[\w.-]+$", str(value or "")):
             raise ValueError("update_check_repo must look like owner/repo")
-        if key in ("account_max_concurrency", "attachment_max_bytes") \
+        if key in ("account_max_concurrency", "attachment_max_bytes",
+                   "image_timeout_sec", "video_timeout_sec",
+                   "video_job_retention_days", "generated_media_max_bytes",
+                   "plan_block_ttl_sec") \
                 and value is not None:
             try:
                 value = int(value)
@@ -4422,6 +6588,9 @@ CONFIG_PATCH_ALLOWED = (
     "public_base_url", "account_max_concurrency",
     "account_queue_timeout_sec", "ip_allowlist", "cors_origins",
     "update_check_enabled", "update_check_repo", "attachment_max_bytes",
+    "image_timeout_sec", "video_timeout_sec", "video_job_retention_days",
+    "generated_media_max_bytes", "plan_detection_enabled",
+    "plan_try_unknown", "plan_block_ttl_sec", "auto_fallback",
 )
 
 # Settings export: deliberately a small safe subset. Never host/port,
@@ -4657,7 +6826,15 @@ def _diagnostics(check_network=True, current_port=None):
         "skills": {"total": len(SKILLS), "enabled": len(_enabled_skills()),
                    "names": sorted(SKILLS)},
         "models": {"total": len(MODELS),
-                   "default": CONFIG.get("default_model", DEFAULT_MODEL)},
+                   "by_kind": {kind: len(_models_of_kind(kind))
+                               for kind in ("chat", "image", "video")},
+                   "default": CONFIG.get("default_model", DEFAULT_MODEL),
+                   "default_image": DEFAULT_IMAGE_MODEL,
+                   "default_video": DEFAULT_VIDEO_MODEL},
+        "plans": {"counts": _plan_counts(_healthy_accounts(accounts)),
+                  "best_plan": _best_plan(_healthy_accounts(accounts)),
+                  "detection_enabled": bool(
+                      CONFIG.get("plan_detection_enabled", True))},
         "extension": {"present": os.path.isdir(ext_dir),
                       "icons_on_disk": sorted(
                           n for n in ("icon16.png", "icon48.png", "icon128.png")
@@ -4713,6 +6890,15 @@ def _print_doctor(report):
             report["accounts"]["strategy"], report["api_keys"]["stored"],
             report["skills"]["total"], report["skills"]["enabled"],
             report["models"]["total"], report["models"]["default"]),
+        "Models by kind: %s | plans: %s (best %s, detection %s)" % (
+            ", ".join("%s %d" % kv for kv in
+                      (report["models"].get("by_kind") or {}).items()),
+            ", ".join("%s %d" % kv for kv in
+                      ((report.get("plans") or {}).get("counts") or {}).items()
+                      if kv[1]) or "none connected",
+            (report.get("plans") or {}).get("best_plan") or "unknown",
+            "on" if (report.get("plans") or {}).get("detection_enabled")
+            else "off"),
         "Gemini reachable: %s" % json.dumps(report["gemini"]),
     ]
     lines += ["WARNING: " + w for w in report["warnings"]]
@@ -4785,6 +6971,12 @@ def _endpoint_group(path):
         return "skills"
     if path.startswith("/v1/models"):
         return "models"
+    if path.startswith("/v1/images"):
+        return "images"
+    if path.startswith("/v1/videos"):
+        return "videos"
+    if path == "/v1/plan":
+        return "plan"
     if path.startswith("/v1beta/"):
         return "google"
     return "other"
@@ -4836,6 +7028,12 @@ def _metrics_text():
         "# TYPE gemini_web2api_skills gauge",
         'gemini_web2api_skills{state="total"} %d' % len(SKILLS),
         'gemini_web2api_skills{state="enabled"} %d' % len(_enabled_skills()),
+        "# TYPE gemini_web2api_models gauge",
+        'gemini_web2api_models{kind="chat"} %d' % len(_models_of_kind("chat")),
+        'gemini_web2api_models{kind="image"} %d' % len(_models_of_kind("image")),
+        'gemini_web2api_models{kind="video"} %d' % len(_models_of_kind("video")),
+        "# TYPE gemini_web2api_video_jobs gauge",
+        "gemini_web2api_video_jobs %d" % len(_load_video_jobs()),
         "# TYPE gemini_web2api_uptime_seconds gauge",
         "gemini_web2api_uptime_seconds %.1f" % (time.time() - _STARTED_AT),
         "# TYPE gemini_web2api_info gauge",
@@ -5041,6 +7239,26 @@ def _openapi_document():
             "Chat completion (tools, skills, streaming, image/video/PDF/audio/text attachments)",
             "openai", body=chat)},
         "/v1/responses": {"post": op("Responses API", "openai", body=obj)},
+        "/v1/plan": {"get": op(
+            "Connected Google AI plans + effective limits (counts only)",
+            "openai")},
+        "/v1/images/generations": {"post": op(
+            "Generate images (Nano Banana 3 default; plan-aware routing, "
+            "403 plan_limit, opt-in auto_fallback always reported)",
+            "media", body={"$ref": "#/components/schemas/ImageGenerationRequest"})},
+        "/v1/images/edits": {"post": op(
+            "Edit images (JSON image/images URLs or data URLs, or "
+            "multipart/form-data with image file parts)",
+            "media", body={"$ref": "#/components/schemas/ImageGenerationRequest"})},
+        "/v1/videos/generations": {"post": op(
+            "Generate a video job (Gemini Omni 1.2 Flash default; 202, "
+            "or wait:true to block until terminal)",
+            "media", body={"$ref": "#/components/schemas/VideoGenerationRequest"})},
+        "/v1/videos": {"post": op("Alias of /v1/videos/generations", "media",
+                                  body=obj)},
+        "/v1/videos/{id}": {"get": op(
+            "One video job (queued/running/succeeded/failed)", "media",
+            params=[path_param("id")])},
         "/v1/skills": {"get": op("List enabled skills", "skills")},
         "/v1/skills/{name}": {"post": op(
             "Run one skill directly (delegate, web-fetch, or a SKILL.md skill)",
@@ -5083,6 +7301,14 @@ def _openapi_document():
     paths["/admin/accounts/{id}/renew"] = {"post": op(
         "Re-validate an account session now", "admin", body=obj,
         params=[path_param("id")])}
+    paths["/admin/accounts/{id}/plan"] = {"patch": op(
+        "Manual Google AI plan override (auto/free/plus/pro/ultra; "
+        "clears learned paywall blocks)", "admin",
+        body={"type": "object", "properties": {"plan_override": {
+            "type": "string",
+            "enum": ["auto", "free", "plus", "pro", "ultra"]}},
+            "required": ["plan_override"]},
+        params=[path_param("id")])}
     paths["/admin/accounts/{id}/reset"] = {"post": op(
         "Reset an account's counters and cooldown", "admin", body=obj,
         params=[path_param("id")])}
@@ -5117,7 +7343,7 @@ def _openapi_document():
                                 "Client endpoints take a Bearer API key; /admin/* "
                                 "takes the admin key."},
         "servers": [{"url": "/", "description": "This server"}],
-        "tags": [{"name": t} for t in ("meta", "openai", "google", "skills", "admin")],
+        "tags": [{"name": t} for t in ("meta", "openai", "media", "google", "skills", "admin")],
         "paths": paths,
         "components": {
             "securitySchemes": {"bearerAuth": {
@@ -5153,6 +7379,62 @@ def _openapi_document():
                              "description": "Caller id (used by affinity routing)"},
                     "max_tokens": {"type": "integer"},
                 }, "required": ["messages"]},
+                "ImageGenerationRequest": {"type": "object", "properties": {
+                    "model": {"type": "string", "example": DEFAULT_IMAGE_MODEL,
+                              "description": "nano-banana-3 (default), nano-banana-pro, nano-banana-2.1, nano-banana-2, nano-banana-2-lite, nano-banana, imagen-4"},
+                    "prompt": {"type": "string"},
+                    "n": {"type": "integer", "default": 1,
+                          "description": "Free up to 4, Google AI Pro/Ultra up to 10 (Nano Banana 3)"},
+                    "aspect_ratio": {"type": "string",
+                                     "enum": ["16:9", "4:3", "1:1", "3:4", "9:16"]},
+                    "size": {"type": "string", "example": "1024x1024",
+                             "description": "Mapped to the nearest aspect ratio"},
+                    "resolution": {"type": "string",
+                                   "description": "1K, 2K, 4K, 8K by model and plan"},
+                    "response_format": {"type": "string",
+                                        "enum": ["url", "b64_json"], "default": "url"},
+                    "transparent_background": {"type": "boolean", "default": False},
+                    "quality": {"type": "string"}, "style": {"type": "string"},
+                    "image": {"type": "string",
+                              "description": "Edits only: URL or data URL"},
+                    "images": {"type": "array", "items": {"type": "string"}},
+                    "auto_fallback": {"type": "boolean", "default": False,
+                                      "description": "Substitute/clamp to the best connected plan; always reported in fallback"},
+                    "user": {"type": "string"},
+                }, "required": ["prompt"]},
+                "VideoGenerationRequest": {"type": "object", "properties": {
+                    "model": {"type": "string", "example": DEFAULT_VIDEO_MODEL,
+                              "description": "gemini-omni-1.2-flash (default, paid plan), veo-3.1, veo-3.1-fast, veo-3.1-lite (Veo may not be reachable via Gemini Web cookies)"},
+                    "prompt": {"type": "string"},
+                    "duration": {"type": "integer",
+                                 "description": "Seconds: Omni 3-10 (15 Ultra), Veo 8"},
+                    "aspect_ratio": {"type": "string"},
+                    "resolution": {"type": "string",
+                                   "description": "720p, 1080p, 4K by model and plan"},
+                    "image": {"type": "string"},
+                    "images": {"type": "array", "items": {"type": "string"}},
+                    "reference_images": {"type": "array",
+                                         "items": {"type": "string"}},
+                    "audio": {"type": "boolean", "default": True},
+                    "wait": {"type": "boolean", "default": False},
+                    "wait_timeout": {"type": "integer",
+                                     "description": "Seconds, capped at 1800"},
+                    "auto_fallback": {"type": "boolean", "default": False},
+                    "user": {"type": "string"},
+                }, "required": ["prompt"]},
+                "VideoJob": {"type": "object", "properties": {
+                    "id": {"type": "string", "example": "vid_..."},
+                    "object": {"type": "string", "example": "video.job"},
+                    "status": {"type": "string",
+                               "enum": ["queued", "running", "succeeded", "failed"]},
+                    "model": {"type": "string"}, "prompt": {"type": "string"},
+                    "created_at": {"type": "integer"},
+                    "updated_at": {"type": "integer"},
+                    "data": {"type": "array", "items": obj},
+                    "text": {"type": "string"},
+                    "error": {"type": ["object", "null"]},
+                    "fallback": {"type": "object"},
+                }},
             },
         },
     }
@@ -5200,261 +7482,1326 @@ self.addEventListener('fetch', (e) => {
 # ---------------------------------------------------------------------------
 
 DASHBOARD_HTML = r"""<!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>gemini-web2api — Dashboard</title>
+<title>Gemweb2api — Dashboard</title>
+<script>
+(function(){try{var t=localStorage.getItem('gw2a_theme');if(t!=='light'&&t!=='dark'){t=(window.matchMedia&&window.matchMedia('(prefers-color-scheme: light)').matches)?'light':'dark';}document.documentElement.setAttribute('data-theme',t);}catch(e){}})();
+</script>
 <style>
-:root{--bg:#0f1115;--panel:#171a21;--panel2:#1e222c;--border:#2a2f3a;--text:#e6e9ef;--muted:#9aa3b2;--accent:#4f8cff;--green:#3fb68b;--red:#e5534b;--amber:#d29922}
+:root{
+  --bg:#07090f;--bg2:#0b0e17;--panel:rgba(255,255,255,.035);--panel-solid:#10141f;--panel2:rgba(255,255,255,.06);
+  --border:rgba(255,255,255,.09);--border-strong:rgba(255,255,255,.16);--text:#eef1f8;--muted:#9aa5bb;--faint:#68738c;
+  --accent:#5b8cff;--violet:#9b72f2;--teal:#2dd4bf;--green:#34d399;--red:#fb7185;--amber:#fbbf24;
+  --grad:linear-gradient(135deg,#4f8cff,#9b72f2 55%,#2dd4bf);
+  --shadow:0 18px 50px rgba(0,0,0,.45);--shadow-sm:0 6px 24px rgba(0,0,0,.30);--r:16px;--r-sm:11px;--code-bg:#0a0d16;
+  --glow-a:rgba(79,140,255,.14);--glow-b:rgba(155,114,242,.11);--glow-c:rgba(45,212,191,.07);
+  --side:rgba(13,17,28,.78);--top:rgba(7,9,15,.72);--code-text:#c9d4f2;
+  --ease:cubic-bezier(.2,.7,.3,1);
+}
+[data-theme="light"]{
+  --bg:#f4f6fb;--bg2:#eef1f8;--panel:rgba(255,255,255,.75);--panel-solid:#ffffff;--panel2:rgba(15,23,42,.05);
+  --border:rgba(15,23,42,.10);--border-strong:rgba(15,23,42,.18);--text:#101627;--muted:#55617a;--faint:#8590a8;
+  --accent:#3b6fe0;--violet:#7c4dff;--teal:#0d9488;--green:#059669;--red:#e11d48;--amber:#b45309;
+  --shadow:0 18px 50px rgba(30,41,82,.13);--shadow-sm:0 6px 24px rgba(30,41,82,.09);--code-bg:#0d1220;
+  --glow-a:rgba(79,140,255,.10);--glow-b:rgba(155,114,242,.08);--glow-c:rgba(45,212,191,.06);
+  --side:rgba(255,255,255,.80);--top:rgba(244,246,251,.78);
+}
 *{box-sizing:border-box;margin:0;padding:0}
-body{background:var(--bg);color:var(--text);font:14px/1.5 -apple-system,"Segoe UI",Roboto,sans-serif}
+html{scrollbar-color:var(--border-strong) transparent}
+body{background:var(--bg);color:var(--text);min-height:100vh;overflow-x:hidden;
+  font:14px/1.55 "Segoe UI Variable Text","Segoe UI",-apple-system,BlinkMacSystemFont,Roboto,"Helvetica Neue",Arial,sans-serif;
+  -webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility;transition:background .22s var(--ease),color .22s var(--ease)}
+body::before{content:"";position:fixed;inset:0;z-index:0;pointer-events:none;
+  background:
+    radial-gradient(720px 460px at 6% -8%,var(--glow-a),transparent 65%),
+    radial-gradient(680px 440px at 102% -6%,var(--glow-b),transparent 65%),
+    radial-gradient(760px 500px at 55% 112%,var(--glow-c),transparent 68%)}
+::selection{background:rgba(155,114,242,.35)}
+::-webkit-scrollbar{width:9px;height:9px}
+::-webkit-scrollbar-thumb{background:var(--border-strong);border-radius:99px;border:2px solid transparent;background-clip:padding-box}
+::-webkit-scrollbar-track{background:transparent}
 a{color:var(--accent);text-decoration:none}
-.sidebar{position:fixed;left:0;top:0;bottom:0;width:220px;background:var(--panel);border-right:1px solid var(--border);padding:20px 0}
-.sidebar h1{font-size:16px;padding:0 20px 16px;border-bottom:1px solid var(--border)}
-.sidebar h1 span{color:var(--accent)}
-.sidebar nav{padding:12px 0}
-.sidebar button{display:block;width:100%;text-align:left;background:none;border:none;color:var(--muted);padding:10px 20px;font-size:14px;cursor:pointer}
-.sidebar button.active,.sidebar button:hover{color:var(--text);background:var(--panel2);border-left:3px solid var(--accent)}
-.main{margin-left:220px;padding:24px;max-width:1100px}
-h2{font-size:20px;margin-bottom:4px}
-.sub{color:var(--muted);margin-bottom:20px}
-.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin-bottom:24px}
-.card{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:16px}
-.card .label{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.5px}
-.card .value{font-size:26px;font-weight:700;margin-top:4px}
-.card .hint{color:var(--muted);font-size:12px}
-table{width:100%;border-collapse:collapse;background:var(--panel);border:1px solid var(--border);border-radius:10px;overflow:hidden}
-th,td{padding:10px 12px;text-align:left;border-bottom:1px solid var(--border);font-size:13px}
-th{color:var(--muted);font-weight:600;background:var(--panel2)}
-tr:last-child td{border-bottom:none}
-.badge{display:inline-block;padding:2px 8px;border-radius:20px;font-size:12px}
-.badge.green{background:rgba(63,182,139,.15);color:var(--green)}
-.badge.red{background:rgba(229,83,75,.15);color:var(--red)}
-.badge.amber{background:rgba(210,153,34,.15);color:var(--amber)}
-.badge.grey{background:rgba(154,163,178,.15);color:var(--muted)}
-button.btn{background:var(--accent);color:#fff;border:none;border-radius:8px;padding:8px 14px;cursor:pointer;font-size:13px}
-button.btn.danger{background:var(--red)}
-button.btn.ghost{background:var(--panel2);color:var(--text);border:1px solid var(--border)}
-input,select,textarea{width:100%;background:var(--panel2);border:1px solid var(--border);color:var(--text);border-radius:8px;padding:8px 10px;font-size:13px}
-label{display:block;color:var(--muted);font-size:12px;margin:12px 0 4px}
-.form-row{display:grid;grid-template-columns:1fr 1fr;gap:12px}
-.page{display:none}.page.active{display:block}
-#login{max-width:380px;margin:120px auto;background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:28px}
-#login h2{margin-bottom:8px}
-.mono{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;word-break:break-all}
-.notice{background:rgba(79,140,255,.12);border:1px solid rgba(79,140,255,.4);border-radius:8px;padding:12px;margin-bottom:16px;font-size:13px}
-.toolbar{display:flex;gap:8px;align-items:center;margin-bottom:12px;flex-wrap:wrap}
+a:hover{text-decoration:underline}
+button{font:inherit;color:inherit}
+:focus-visible{outline:none;box-shadow:0 0 0 3px rgba(91,140,255,.35);border-radius:8px}
+.mono{font-family:"Cascadia Code","Cascadia Mono",ui-monospace,Consolas,"SF Mono",Menlo,monospace;font-size:12.5px;word-break:break-all}
+.ic{width:17px;height:17px;flex:none;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.ic.sm{width:14px;height:14px}.ic.lg{width:20px;height:20px}
+.eyebrow{font-size:11px;letter-spacing:.09em;text-transform:uppercase;color:var(--faint);font-weight:650}
+h2{font-size:25px;line-height:1.15;letter-spacing:-.025em;font-weight:720}
+h3{font-size:15.5px;letter-spacing:-.02em;font-weight:680}
+.sub{color:var(--muted);font-size:13.5px;max-width:74ch}
+.page-head{margin:4px 0 20px}
+.page-head .sub{margin-top:6px}
+.page-head-row{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap}
+
+/* ---------- buttons / inputs / pills ---------- */
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;background:var(--grad);color:#fff;border:1px solid transparent;
+  border-radius:11px;padding:9px 16px;font-size:13.5px;font-weight:600;cursor:pointer;white-space:nowrap;
+  box-shadow:0 8px 20px rgba(91,108,255,.28);transition:filter .18s var(--ease),transform .18s var(--ease),background .18s,border-color .18s,color .18s}
+.btn:hover{filter:brightness(1.08);text-decoration:none}
+.btn:active{transform:scale(.98)}
+.btn.ghost{background:var(--panel2);color:var(--text);border-color:var(--border);box-shadow:none}
+.btn.ghost:hover{border-color:var(--border-strong);filter:none;background:var(--panel2)}
+.btn.danger{background:rgba(251,113,133,.10);color:var(--red);border-color:rgba(251,113,133,.32);box-shadow:none}
+.btn.danger:hover{background:rgba(251,113,133,.17);filter:none}
+.btn.danger-solid{background:linear-gradient(135deg,#f43f5e,#e11d48);color:#fff;border-color:transparent;box-shadow:0 8px 20px rgba(225,29,72,.30)}
+.btn.small{padding:7px 11px;font-size:12.5px;border-radius:9px}
+.btn[disabled]{opacity:.55;cursor:default;transform:none}
+.icon-btn{display:inline-flex;align-items:center;justify-content:center;width:34px;height:34px;flex:none;border-radius:10px;
+  background:var(--panel2);border:1px solid var(--border);color:var(--muted);cursor:pointer;transition:color .18s,border-color .18s,transform .18s var(--ease)}
+.icon-btn:hover{color:var(--text);border-color:var(--border-strong)}
+.icon-btn:active{transform:scale(.96)}
+input,select,textarea{width:100%;background:var(--bg2);border:1px solid var(--border);color:var(--text);border-radius:11px;
+  padding:10px 12px;font:inherit;font-size:13.5px;transition:border-color .18s,box-shadow .18s}
+[data-theme="light"] input,[data-theme="light"] select,[data-theme="light"] textarea{background:rgba(255,255,255,.85)}
+input::placeholder,textarea::placeholder{color:var(--faint)}
+input:focus,select:focus,textarea:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px rgba(91,140,255,.22)}
+select{appearance:none;-webkit-appearance:none;padding-right:34px;cursor:pointer;
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%239aa5bb' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat:no-repeat;background-position:right 11px center}
+textarea{resize:vertical;line-height:1.55}
+textarea.mono{font-size:12.5px}
+label{display:block;color:var(--muted);font-size:12.5px;font-weight:600;margin:14px 0 6px}
+label:first-child{margin-top:0}
+input[type="checkbox"]{width:16px;height:16px;accent-color:var(--violet);cursor:pointer;padding:0}
+input[type="file"]{padding:8px 10px;font-size:12.5px;color:var(--muted)}
+.badge{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;font-size:11.5px;font-weight:600;
+  border:1px solid var(--border);background:var(--panel2);color:var(--muted);white-space:nowrap;line-height:1.45}
+.badge .dot{width:6px;height:6px;border-radius:99px;background:currentColor;flex:none}
+.badge.green{background:rgba(52,211,153,.12);color:var(--green);border-color:rgba(52,211,153,.30)}
+.badge.red{background:rgba(251,113,133,.12);color:var(--red);border-color:rgba(251,113,133,.30)}
+.badge.amber{background:rgba(251,191,36,.12);color:var(--amber);border-color:rgba(251,191,36,.32)}
+.badge.blue{background:rgba(91,140,255,.13);color:var(--accent);border-color:rgba(91,140,255,.32)}
+.badge.violet{background:rgba(155,114,242,.13);color:var(--violet);border-color:rgba(155,114,242,.34)}
+.badge.teal{background:rgba(45,212,191,.11);color:var(--teal);border-color:rgba(45,212,191,.30)}
+.badge.grey{background:var(--panel2);color:var(--muted)}
+.badge.method{font-family:"Cascadia Code",ui-monospace,Consolas,monospace;font-size:11px;letter-spacing:.02em}
+.dot-live{width:8px;height:8px;border-radius:99px;background:var(--green);flex:none;box-shadow:0 0 0 3px rgba(52,211,153,.18)}
+.dot-live.warn{background:var(--amber);box-shadow:0 0 0 3px rgba(251,191,36,.18)}
+.dot-live.off{background:var(--faint);box-shadow:0 0 0 3px var(--panel2)}
+.dot-live.bad{background:var(--red);box-shadow:0 0 0 3px rgba(251,113,133,.18)}
+.notice{background:linear-gradient(90deg,rgba(79,140,255,.12),rgba(155,114,242,.08));border:1px solid rgba(91,140,255,.32);
+  border-radius:13px;padding:13px 15px;margin-bottom:16px;font-size:13px;line-height:1.55}
+.notice.warn{background:rgba(251,191,36,.09);border-color:rgba(251,191,36,.34)}
+.toolbar{display:flex;gap:9px;align-items:center;margin-bottom:14px;flex-wrap:wrap}
 .toolbar select,.toolbar input{width:auto}
-pre.log{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:14px;overflow:auto;font-size:12px;max-height:420px}
+.toolbar .grow{flex:1}
+.search-wrap{position:relative;flex:1;min-width:190px;max-width:380px}
+.search-wrap .ic{position:absolute;left:12px;top:50%;transform:translateY(-50%);color:var(--faint);pointer-events:none}
+.search-wrap input{width:100%;padding-left:37px}
+.check-line{display:inline-flex;align-items:center;gap:8px;margin:0;font-size:13px;color:var(--muted);cursor:pointer;font-weight:550}
+
+/* ---------- cards / tables / code ---------- */
+.card{background:var(--panel);border:1px solid var(--border);border-radius:var(--r);padding:20px;
+  backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)}
+.card.pad0{padding:0;overflow:hidden}
+.card-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:17px 20px 13px;flex-wrap:wrap}
+.card-head h3{display:flex;align-items:center;gap:9px}
+.card-head .sub{font-size:12.5px;margin-top:2px}
+.table-wrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+th,td{padding:12px 14px;text-align:left;border-bottom:1px solid var(--border);font-size:13px;vertical-align:middle}
+th{font-size:11px;letter-spacing:.09em;text-transform:uppercase;color:var(--faint);font-weight:650;white-space:nowrap;padding-top:10px;padding-bottom:10px}
+tbody tr{transition:background .15s}
+tbody tr:hover{background:var(--panel2)}
+tbody tr:last-child td{border-bottom:none}
+td.actions{white-space:nowrap;text-align:right}
+td.actions .btn{margin-left:6px}
+.empty{padding:38px 24px;text-align:center;color:var(--muted)}
+.empty .empty-ic{width:46px;height:46px;margin:0 auto 13px;border-radius:14px;display:flex;align-items:center;justify-content:center;
+  background:linear-gradient(135deg,rgba(79,140,255,.16),rgba(155,114,242,.14) 55%,rgba(45,212,191,.12));
+  border:1px solid var(--border);color:var(--accent)}
+.empty h3{color:var(--text);margin-bottom:5px}
+.empty p{font-size:13px;max-width:46ch;margin:0 auto 15px}
+pre.log{background:var(--code-bg);color:var(--code-text);border:1px solid var(--border);border-radius:13px;padding:16px 18px;
+  overflow:auto;font-family:"Cascadia Code","Cascadia Mono",ui-monospace,Consolas,Menlo,monospace;font-size:12.5px;line-height:1.65;max-height:460px}
+.code-block{position:relative;background:var(--code-bg);border:1px solid var(--border);border-radius:13px;overflow:hidden}
+.code-block .code-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px 8px 15px;
+  border-bottom:1px solid rgba(255,255,255,.08);color:#8590a8;font-size:11px;letter-spacing:.09em;text-transform:uppercase;font-weight:650}
+.code-block pre{padding:15px 17px;overflow-x:auto;color:var(--code-text);
+  font-family:"Cascadia Code","Cascadia Mono",ui-monospace,Consolas,Menlo,monospace;font-size:12.5px;line-height:1.7;white-space:pre}
+.copy-btn{display:inline-flex;align-items:center;gap:6px;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.13);
+  color:#c9d4f2;border-radius:8px;padding:5px 10px;font-size:12px;font-weight:600;cursor:pointer;letter-spacing:0;text-transform:none;
+  transition:background .15s,transform .15s var(--ease)}
+.copy-btn:hover{background:rgba(255,255,255,.13)}
+.copy-btn:active{transform:scale(.97)}
+.form-row{display:grid;grid-template-columns:1fr 1fr;gap:6px 14px}
+.form-actions{display:flex;gap:9px;align-items:center;flex-wrap:wrap;margin-top:16px}
+.hint-text{color:var(--faint);font-size:12.5px;margin-top:8px}
+details.fold{background:var(--panel);border:1px solid var(--border);border-radius:var(--r);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)}
+details.fold>summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:12px;padding:17px 20px;border-radius:var(--r)}
+details.fold>summary::-webkit-details-marker{display:none}
+details.fold>summary:hover{background:var(--panel2)}
+details.fold>summary .chev{margin-left:auto;color:var(--faint);transition:transform .2s var(--ease)}
+details.fold[open]>summary .chev{transform:rotate(180deg)}
+details.fold .fold-body{padding:4px 20px 20px;border-top:1px solid var(--border)}
+details.fold .fold-body>.sub{margin:12px 0 4px}
+.tile-ic{width:36px;height:36px;flex:none;border-radius:11px;display:flex;align-items:center;justify-content:center;
+  background:linear-gradient(135deg,rgba(79,140,255,.18),rgba(155,114,242,.15) 55%,rgba(45,212,191,.13));
+  border:1px solid var(--border);color:var(--accent)}
+.tile-ic.violet{color:var(--violet)}.tile-ic.teal{color:var(--teal)}
+.tile-ic.green{color:var(--green)}.tile-ic.amber{color:var(--amber)}.tile-ic.red{color:var(--red)}
+
+/* toggle switch */
+.switch{position:relative;width:38px;height:22px;flex:none;border-radius:999px;border:1px solid var(--border-strong);
+  background:var(--panel2);cursor:pointer;padding:0;transition:background .2s var(--ease),border-color .2s}
+.switch::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:99px;background:var(--muted);
+  transition:transform .2s var(--ease),background .2s;box-shadow:0 2px 6px rgba(0,0,0,.25)}
+.switch[aria-checked="true"]{background:var(--grad);border-color:transparent}
+.switch[aria-checked="true"]::after{transform:translateX(16px);background:#fff}
+
+/* ---------- app shell ---------- */
+#app{position:relative;z-index:1}
+.sidebar{position:fixed;left:0;top:0;bottom:0;width:248px;z-index:40;display:flex;flex-direction:column;
+  background:var(--side);border-right:1px solid var(--border);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);
+  transition:transform .24s var(--ease)}
+.brand{display:flex;align-items:center;gap:12px;padding:20px 18px 16px}
+.logo-tile{width:40px;height:40px;flex:none;border-radius:13px;display:flex;align-items:center;justify-content:center;
+  background:linear-gradient(150deg,rgba(79,140,255,.20),rgba(155,114,242,.16) 55%,rgba(45,212,191,.14));
+  border:1px solid var(--border-strong);box-shadow:var(--shadow-sm),inset 0 1px 0 rgba(255,255,255,.14)}
+.logo-tile svg{width:23px;height:23px}
+.wordmark{font-size:16.5px;font-weight:730;letter-spacing:-.025em;line-height:1.1}
+.wordmark .grad-text{background:var(--grad);-webkit-background-clip:text;background-clip:text;color:transparent}
+.brand .tagline{font-size:11.5px;color:var(--faint);margin-top:2px;letter-spacing:.01em}
+.sidebar nav{flex:1;overflow-y:auto;padding:6px 12px 14px}
+.nav-group{font-size:10.5px;letter-spacing:.10em;text-transform:uppercase;color:var(--faint);font-weight:680;margin:17px 10px 7px}
+.nav-group:first-child{margin-top:8px}
+.nav-item{position:relative;display:flex;align-items:center;gap:11px;width:100%;text-align:left;background:none;border:none;
+  color:var(--muted);padding:8.5px 11px;font-size:13.5px;font-weight:550;cursor:pointer;border-radius:10px;margin-bottom:2px;
+  transition:background .16s,color .16s}
+.nav-item .ic{color:var(--faint);transition:color .16s}
+.nav-item:hover{background:var(--panel2);color:var(--text);text-decoration:none}
+.nav-item:hover .ic{color:var(--muted)}
+.nav-item.active{color:var(--text);font-weight:650;
+  background:linear-gradient(90deg,rgba(79,140,255,.16),rgba(155,114,242,.10) 70%,rgba(45,212,191,.06))}
+.nav-item.active .ic{color:var(--accent)}
+.nav-item.active::before{content:"";position:absolute;left:-12px;top:50%;transform:translateY(-50%);width:3px;height:19px;
+  border-radius:0 4px 4px 0;background:var(--grad)}
+.nav-item .ext{margin-left:auto;color:var(--faint);width:13px;height:13px}
+.nav-item .nav-count{margin-left:auto;font-size:11px;font-weight:650;color:var(--faint);background:var(--panel2);
+  border:1px solid var(--border);padding:1px 7px;border-radius:999px;font-variant-numeric:tabular-nums}
+.side-foot{border-top:1px solid var(--border);padding:14px 16px 16px;display:flex;flex-direction:column;gap:11px}
+.status-pill{display:flex;align-items:center;gap:9px;background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:10px 12px;min-width:0}
+.status-pill .sp-main{font-size:12.5px;font-weight:650;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.status-pill .sp-sub{font-size:11.5px;color:var(--faint);line-height:1.35;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.side-foot-row{display:flex;align-items:center;gap:8px}
+.side-foot-row .health{flex:1;min-width:0;font-size:12px;color:var(--muted);line-height:1.35}
+.side-foot-row .health b{color:var(--text);font-weight:680}
+#sideStatus{font-size:11px;color:var(--faint);line-height:1.45;word-break:break-word}
+#sideStatus:empty{display:none}
+.backdrop{position:fixed;inset:0;z-index:39;background:rgba(4,6,12,.55);backdrop-filter:blur(3px);-webkit-backdrop-filter:blur(3px);
+  opacity:0;pointer-events:none;transition:opacity .22s var(--ease)}
+.backdrop.show{opacity:1;pointer-events:auto}
+.main{margin-left:248px;min-height:100vh;display:flex;flex-direction:column}
+.topbar{position:sticky;top:0;z-index:30;display:flex;align-items:center;gap:12px;padding:12px 28px;
+  background:var(--top);border-bottom:1px solid var(--border);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px)}
+.crumb{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--faint);min-width:0;white-space:nowrap}
+.crumb b{color:var(--text);font-weight:650}
+.crumb .sep{color:var(--border-strong)}
+.topbar .spacer{flex:1}
+.base-chip{display:flex;align-items:center;gap:9px;background:var(--panel);border:1px solid var(--border);border-radius:11px;
+  padding:5px 6px 5px 12px;min-width:0}
+.base-chip .eyebrow{font-size:9.5px}
+.base-chip .mono{color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:240px}
+.base-chip .icon-btn{width:28px;height:28px;border-radius:8px}
+#hamburger{display:none}
+.content{width:100%;max-width:1180px;margin:0 auto;padding:26px 28px 64px}
+.page{display:none}
+.page.active{display:block;animation:pageIn .24s var(--ease)}
+@keyframes pageIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+.stack{display:flex;flex-direction:column;gap:16px}
+.grid-2{display:grid;grid-template-columns:1fr 1fr;gap:16px;align-items:start}
+
+/* ---------- overview ---------- */
+.hero{position:relative;overflow:hidden;border-radius:20px;border:1px solid var(--border);padding:26px 28px;margin-bottom:16px;
+  background:
+    radial-gradient(560px 300px at 0% 0%,rgba(79,140,255,.20),transparent 65%),
+    radial-gradient(520px 300px at 62% -30%,rgba(155,114,242,.18),transparent 65%),
+    radial-gradient(460px 300px at 108% 120%,rgba(45,212,191,.14),transparent 65%),
+    var(--panel)}
+[data-theme="light"] .hero{background:
+    radial-gradient(560px 300px at 0% 0%,rgba(79,140,255,.16),transparent 65%),
+    radial-gradient(520px 300px at 62% -30%,rgba(155,114,242,.14),transparent 65%),
+    radial-gradient(460px 300px at 108% 120%,rgba(45,212,191,.12),transparent 65%),
+    rgba(255,255,255,.80)}
+.hero .hero-spark{position:absolute;right:-26px;top:-34px;width:190px;height:190px;opacity:.13;pointer-events:none;transform:rotate(12deg)}
+.hero h2{font-size:27px;max-width:22ch}
+.hero .sub{margin-top:7px;position:relative}
+.hero-meta{display:flex;gap:8px;flex-wrap:wrap;margin-top:17px;position:relative}
+.hero-meta .badge{background:var(--panel);backdrop-filter:blur(6px)}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(148px,1fr));gap:13px;margin-bottom:16px}
+.stat{background:var(--panel);border:1px solid var(--border);border-radius:var(--r);padding:17px 18px 15px;min-width:0;
+  backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);transition:border-color .18s,transform .18s var(--ease)}
+.stat:hover{border-color:var(--border-strong);transform:translateY(-1px)}
+.stat-top{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px}
+.stat .label{font-size:11px;letter-spacing:.09em;text-transform:uppercase;color:var(--faint);font-weight:650}
+.stat .tile-ic{width:31px;height:31px;border-radius:9px}
+.stat .tile-ic .ic{width:16px;height:16px}
+.stat .value{font-size:29px;font-weight:720;letter-spacing:-.03em;line-height:1.05;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.stat .value .unit{font-size:14px;font-weight:600;color:var(--faint);letter-spacing:0;margin-left:3px}
+.stat .hint{color:var(--muted);font-size:12px;margin-top:6px;line-height:1.45}
+.quick{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:13px;margin-bottom:16px}
+.quick-card{display:flex;align-items:center;gap:13px;text-align:left;background:var(--panel);border:1px solid var(--border);
+  border-radius:var(--r);padding:15px 17px;cursor:pointer;color:var(--text);width:100%;
+  backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);
+  transition:border-color .18s,transform .18s var(--ease),box-shadow .18s}
+.quick-card:hover{border-color:var(--border-strong);transform:translateY(-1px);box-shadow:var(--shadow-sm);text-decoration:none}
+.quick-card:active{transform:scale(.99)}
+.quick-card .q-title{font-size:13.5px;font-weight:660;letter-spacing:-.01em;line-height:1.3}
+.quick-card .q-sub{font-size:12px;color:var(--faint);line-height:1.4;margin-top:1px}
+.quick-card .q-arrow{margin-left:auto;color:var(--faint)}
+.bar-list{padding:4px 20px 16px;display:flex;flex-direction:column}
+.bar-row{padding:9px 0;border-bottom:1px solid var(--border)}
+.bar-row:last-child{border-bottom:none}
+.bar-top{display:flex;align-items:baseline;gap:10px;margin-bottom:7px;min-width:0}
+.bar-name{font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.bar-num{margin-left:auto;font-size:12.5px;color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+.bar-num b{color:var(--text);font-weight:680}
+.bar-track{height:7px;border-radius:99px;background:var(--panel2);overflow:hidden}
+.bar-fill{height:100%;border-radius:99px;background:var(--grad);min-width:7px;transition:width .5s var(--ease)}
+.first-req{padding:22px}
+.first-req .grid-fr{display:grid;grid-template-columns:minmax(200px,300px) 1fr;gap:22px;align-items:center}
+
+/* ---------- accounts ---------- */
+.connect{position:relative;overflow:hidden;padding:24px}
+.connect::before{content:"";position:absolute;inset:0;pointer-events:none;
+  background:radial-gradient(480px 240px at 0% 0%,rgba(79,140,255,.15),transparent 65%),
+             radial-gradient(440px 240px at 105% 115%,rgba(45,212,191,.11),transparent 65%)}
+.connect>*{position:relative}
+.connect-grid{display:grid;grid-template-columns:1fr auto;gap:20px;align-items:center}
+.connect-actions{display:flex;flex-direction:column;gap:9px;min-width:236px}
+.connect-actions .btn{width:100%;padding:12px 18px}
+.steps{display:flex;gap:8px;flex-wrap:wrap;margin-top:15px}
+.step{display:inline-flex;align-items:center;gap:8px;font-size:12px;color:var(--muted);background:var(--panel);
+  border:1px solid var(--border);border-radius:999px;padding:5px 12px 5px 6px}
+.step b{width:19px;height:19px;border-radius:99px;background:var(--grad);color:#fff;font-size:11px;font-weight:700;
+  display:inline-flex;align-items:center;justify-content:center;flex:none}
+.account-list{display:flex;flex-direction:column;gap:12px}
+.account{background:var(--panel);border:1px solid var(--border);border-radius:var(--r);padding:17px 19px;
+  backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);transition:border-color .18s}
+.account:hover{border-color:var(--border-strong)}
+.account-top{display:flex;align-items:center;gap:13px;flex-wrap:wrap}
+.avatar{width:40px;height:40px;flex:none;border-radius:13px;display:flex;align-items:center;justify-content:center;
+  font-size:15px;font-weight:720;color:#fff;background:var(--grad);box-shadow:0 6px 16px rgba(91,108,255,.28);position:relative}
+.avatar .dot-live{position:absolute;right:-2px;bottom:-2px;border:2px solid var(--bg);box-shadow:none;width:11px;height:11px}
+.account-name{font-size:14.5px;font-weight:680;letter-spacing:-.015em;line-height:1.3;display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+.account-meta{font-size:12px;color:var(--faint);margin-top:2px;display:flex;gap:7px;flex-wrap:wrap;align-items:center}
+.account-meta .mono{color:var(--muted);background:var(--panel2);border:1px solid var(--border);padding:1px 7px;border-radius:7px;font-size:11.5px}
+.account-actions{margin-left:auto;display:flex;gap:7px;flex-wrap:wrap}
+.account-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(105px,1fr));gap:10px;margin-top:15px;
+  padding-top:14px;border-top:1px solid var(--border)}
+.mini .m-label{font-size:10.5px;letter-spacing:.09em;text-transform:uppercase;color:var(--faint);font-weight:650}
+.mini .m-value{font-size:16.5px;font-weight:700;letter-spacing:-.02em;margin-top:3px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.mini .m-value.small{font-size:12.5px;font-weight:600;color:var(--muted);letter-spacing:0;white-space:normal;line-height:1.4}
+.account-warn{display:flex;gap:9px;align-items:flex-start;margin-top:13px;font-size:12.5px;color:var(--amber);
+  background:rgba(251,191,36,.08);border:1px solid rgba(251,191,36,.28);border-radius:11px;padding:10px 13px;line-height:1.5}
+.account-warn .ic{margin-top:1px}
+
+/* ---------- keys ---------- */
+.key-reveal{border:1px solid rgba(52,211,153,.38);border-radius:var(--r);padding:18px 20px;margin-bottom:16px;
+  background:linear-gradient(120deg,rgba(52,211,153,.10),rgba(79,140,255,.08) 60%,rgba(155,114,242,.08))}
+.key-reveal .kr-top{display:flex;align-items:center;gap:11px;flex-wrap:wrap}
+.key-reveal .kr-key{display:flex;align-items:center;gap:10px;margin-top:13px;background:var(--code-bg);
+  border:1px solid var(--border);border-radius:12px;padding:8px 8px 8px 15px}
+.key-reveal .kr-key .mono{flex:1;color:var(--code-text);font-size:13px;min-width:0}
+.pill-row{display:flex;gap:5px;flex-wrap:wrap}
+.security{border-color:rgba(251,191,36,.26)}
+.security .tile-ic{color:var(--amber)}
+
+/* ---------- models / skills ---------- */
+.model-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(318px,1fr));gap:14px}
+.model{position:relative;background:var(--panel);border:1px solid var(--border);border-radius:var(--r);padding:19px 20px;
+  display:flex;flex-direction:column;gap:0;overflow:hidden;backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);
+  transition:border-color .18s,transform .18s var(--ease),box-shadow .18s}
+.model:hover{border-color:var(--border-strong);transform:translateY(-1px);box-shadow:var(--shadow-sm)}
+.model.flagship::before{content:"";position:absolute;left:0;right:0;top:0;height:3px;background:var(--grad)}
+.model.flagship{background:
+  radial-gradient(340px 170px at 0% 0%,rgba(79,140,255,.12),transparent 68%),
+  radial-gradient(320px 170px at 105% 0%,rgba(155,114,242,.11),transparent 68%),var(--panel)}
+.model-top{display:flex;align-items:flex-start;gap:12px}
+.model-id{font-family:"Cascadia Code",ui-monospace,Consolas,monospace;font-size:14px;font-weight:650;letter-spacing:-.01em;
+  line-height:1.35;word-break:break-all}
+.model-badges{display:flex;gap:6px;flex-wrap:wrap;margin-top:7px}
+.model-desc{color:var(--muted);font-size:13px;line-height:1.55;margin-top:11px;flex:1}
+.model-nums{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:16px;padding-top:14px;border-top:1px solid var(--border)}
+.model-foot{display:flex;align-items:center;gap:8px;margin-top:15px;flex-wrap:wrap}
+.model-foot .pill-row{flex:1}
+.skill-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(318px,1fr));gap:14px}
+.skill{background:var(--panel);border:1px solid var(--border);border-radius:var(--r);padding:19px 20px;display:flex;flex-direction:column;
+  backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);transition:border-color .18s,transform .18s var(--ease)}
+.skill:hover{border-color:var(--border-strong);transform:translateY(-1px)}
+.skill.off{opacity:.72}
+.skill-top{display:flex;align-items:center;gap:12px}
+.skill-name{font-family:"Cascadia Code",ui-monospace,Consolas,monospace;font-size:13.5px;font-weight:650;word-break:break-all;line-height:1.35}
+.skill-state{font-size:11.5px;color:var(--faint);margin-top:2px}
+.skill-desc{color:var(--muted);font-size:13px;line-height:1.58;margin-top:12px;flex:1}
+.skill-foot{display:flex;align-items:center;gap:8px;margin-top:16px;padding-top:14px;border-top:1px solid var(--border)}
+#skillEditorContent{min-height:250px;background:var(--code-bg);color:var(--code-text);border-radius:13px;padding:15px 17px;line-height:1.7}
+#skillEditorContent::placeholder{color:#5b657d}
+
+/* ---------- diagnostics / config ---------- */
+.check-list{display:grid;grid-template-columns:1fr 1fr;gap:0 26px;padding:6px 20px 14px}
+.check{display:flex;gap:12px;align-items:flex-start;padding:12px 0;border-bottom:1px solid var(--border);min-width:0}
+.check-ic{width:26px;height:26px;flex:none;border-radius:9px;display:flex;align-items:center;justify-content:center;border:1px solid var(--border)}
+.check-ic .ic{width:14px;height:14px;stroke-width:2.2}
+.check-ic.pass{background:rgba(52,211,153,.12);color:var(--green);border-color:rgba(52,211,153,.30)}
+.check-ic.warn{background:rgba(251,191,36,.12);color:var(--amber);border-color:rgba(251,191,36,.32)}
+.check-ic.fail{background:rgba(251,113,133,.12);color:var(--red);border-color:rgba(251,113,133,.30)}
+.check-ic.info{background:rgba(91,140,255,.11);color:var(--accent);border-color:rgba(91,140,255,.28)}
+.check-title{font-size:13.5px;font-weight:640;letter-spacing:-.01em;line-height:1.35}
+.check-detail{font-size:12.5px;color:var(--muted);line-height:1.5;margin-top:2px;word-break:break-word}
+.check-detail .mono{font-size:11.5px}
+.diag-summary{display:flex;align-items:center;gap:13px;padding:17px 20px 13px;flex-wrap:wrap}
+.section-title{display:flex;align-items:center;gap:12px;margin-bottom:6px}
+.section-title .sub{font-size:12.5px;margin-top:1px}
+.card .section-title{margin-bottom:14px}
+.latency{font-variant-numeric:tabular-nums;white-space:nowrap}
+.time-cell{color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}
+
+/* ---------- login ---------- */
+#login{position:relative;z-index:1;min-height:100vh;display:none;align-items:center;justify-content:center;padding:28px 18px}
+.login-card{position:relative;width:100%;max-width:412px;border-radius:22px;padding:36px 34px 30px;overflow:hidden;
+  background:var(--panel);border:1px solid var(--border-strong);box-shadow:var(--shadow);
+  backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);animation:pageIn .3s var(--ease)}
+.login-card::before{content:"";position:absolute;left:0;right:0;top:0;height:3px;background:var(--grad)}
+.login-card::after{content:"";position:absolute;inset:0;pointer-events:none;
+  background:radial-gradient(340px 200px at 50% -10%,rgba(155,114,242,.16),transparent 70%)}
+.login-card>*{position:relative;z-index:1}
+.login-brand{text-align:center;margin-bottom:26px}
+.login-brand .logo-tile{width:58px;height:58px;border-radius:18px;margin:0 auto 16px}
+.login-brand .logo-tile svg{width:34px;height:34px}
+.login-brand .wordmark{font-size:24px}
+.login-brand .tagline{color:var(--muted);font-size:13px;margin-top:6px}
+.key-field{position:relative}
+.key-field input{padding:12px 46px 12px 14px;font-family:"Cascadia Code",ui-monospace,Consolas,monospace;font-size:13px}
+.key-field .icon-btn{position:absolute;right:6px;top:50%;transform:translateY(-50%);width:32px;height:32px;border:none;background:transparent}
+.key-field .icon-btn:hover{background:var(--panel2)}
+#login .btn.big{width:100%;padding:13px 18px;font-size:14px;border-radius:12px;margin-top:16px}
+#loginError{display:none;gap:9px;align-items:flex-start;margin-top:14px;font-size:13px;line-height:1.5;color:var(--red);
+  background:rgba(251,113,133,.09);border:1px solid rgba(251,113,133,.30);border-radius:11px;padding:11px 13px}
+#loginError.show{display:flex}
+.login-hint{margin-top:20px;padding-top:17px;border-top:1px solid var(--border);font-size:12.5px;color:var(--faint);line-height:1.65}
+.login-hint .mono{color:var(--muted);background:var(--panel2);border:1px solid var(--border);padding:1px 6px;border-radius:6px;font-size:11.5px}
+.login-theme{position:absolute;top:18px;right:18px;z-index:2}
+
+/* ---------- toasts / modal / skeletons ---------- */
+#toasts{position:fixed;right:20px;bottom:20px;z-index:80;display:flex;flex-direction:column;gap:10px;max-width:min(380px,calc(100vw - 40px))}
+.toast{display:flex;gap:11px;align-items:flex-start;background:var(--panel-solid);border:1px solid var(--border-strong);
+  border-radius:14px;padding:13px 15px;box-shadow:var(--shadow);font-size:13px;line-height:1.5;
+  animation:toastIn .26s var(--ease)}
+.toast.out{opacity:0;transform:translateY(6px);transition:opacity .2s,transform .2s var(--ease)}
+.toast .check-ic{margin-top:1px}
+.toast b{display:block;font-weight:660;letter-spacing:-.01em}
+.toast span{color:var(--muted)}
+@keyframes toastIn{from{opacity:0;transform:translateY(10px) scale(.98)}to{opacity:1;transform:none}}
+.modal-back{position:fixed;inset:0;z-index:70;background:rgba(4,6,12,.58);backdrop-filter:blur(5px);-webkit-backdrop-filter:blur(5px);
+  display:none;align-items:center;justify-content:center;padding:20px}
+.modal-back.show{display:flex}
+.modal{width:100%;max-width:420px;background:var(--panel-solid);border:1px solid var(--border-strong);border-radius:20px;
+  padding:26px;box-shadow:var(--shadow);animation:modalIn .22s var(--ease)}
+@keyframes modalIn{from{opacity:0;transform:scale(.96) translateY(8px)}to{opacity:1;transform:none}}
+.modal .tile-ic{width:44px;height:44px;border-radius:14px;margin-bottom:15px}
+.modal h3{font-size:17px;margin-bottom:7px}
+.modal .sub{font-size:13.5px}
+.modal-actions{display:flex;gap:9px;justify-content:flex-end;margin-top:22px;flex-wrap:wrap}
+.skel{border-radius:var(--r);border:1px solid var(--border);background:var(--panel);padding:18px;overflow:hidden}
+.skel .line{height:12px;border-radius:6px;margin-bottom:11px;
+  background:linear-gradient(90deg,var(--panel2) 25%,var(--border) 50%,var(--panel2) 75%);
+  background-size:200% 100%;animation:shimmer 1.3s infinite linear}
+.skel .line:last-child{margin-bottom:0}
+@keyframes shimmer{from{background-position:200% 0}to{background-position:-200% 0}}
+.spinner{width:16px;height:16px;flex:none;border-radius:99px;border:2px solid var(--border-strong);
+  border-top-color:var(--accent);animation:spin .7s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+
+/* ---------- media models ---------- */
+.tabs{display:inline-flex;gap:3px;background:var(--panel);border:1px solid var(--border);border-radius:13px;padding:4px;flex-wrap:wrap}
+.tab{display:inline-flex;align-items:center;gap:7px;background:none;border:none;color:var(--muted);cursor:pointer;
+  padding:7px 14px;border-radius:9px;font-size:13px;font-weight:600;transition:background .16s,color .16s}
+.tab:hover{color:var(--text)}
+.tab.active{color:var(--text);background:linear-gradient(90deg,rgba(79,140,255,.20),rgba(155,114,242,.15) 70%,rgba(45,212,191,.10));
+  box-shadow:inset 0 0 0 1px var(--border)}
+.tab .nav-count{font-size:10.5px;font-weight:680;color:var(--faint);background:var(--panel2);border:1px solid var(--border);
+  padding:0 6px;border-radius:999px;font-variant-numeric:tabular-nums}
+.kind-section{margin-bottom:28px}
+.kind-head{display:flex;align-items:center;gap:13px;margin:4px 0 15px;flex-wrap:wrap}
+.kind-head h3{font-size:17px}
+.kind-head .sub{font-size:12.5px;margin-top:1px}
+.kind-head .rule{flex:1;height:1px;background:var(--border);min-width:30px}
+.model.hero-model{grid-column:span 2}
+.model.hero-model .model-id{font-size:15.5px}
+.model.hero-model .hero-name{font-size:20px;font-weight:730;letter-spacing:-.025em;line-height:1.15;margin-bottom:3px}
+.model.hero-model .hero-name .grad-text{background:var(--grad);-webkit-background-clip:text;background-clip:text;color:transparent}
+.model .model-name{font-size:14.5px;font-weight:690;letter-spacing:-.015em;line-height:1.3}
+.model .model-id.sub-id{font-size:11.5px;color:var(--faint);font-weight:550;margin-top:2px}
+.model .cap-note{font-size:12px;color:var(--faint);line-height:1.55;margin-top:10px}
+.model .example{margin-top:13px}
+.model .example pre{font-size:11.5px;line-height:1.6;padding:12px 14px}
+.honest-note{display:flex;gap:13px;align-items:flex-start}
+.honest-note p{color:var(--muted);font-size:13px;line-height:1.65}
+.honest-note b{color:var(--text)}
+@media (max-width:760px){.model.hero-model{grid-column:span 1}}
+
+/* ---------- plans ---------- */
+.badge.plan-pro,.badge.plan-ultra{background:var(--grad);color:#fff;border-color:transparent;
+  box-shadow:0 4px 12px rgba(91,108,255,.30);font-weight:700}
+.badge.plan-plus{background:rgba(91,140,255,.14);color:var(--accent);border-color:rgba(91,140,255,.36)}
+.badge.plan-free{background:rgba(45,212,191,.11);color:var(--teal);border-color:rgba(45,212,191,.30)}
+.badge.plan-unknown{background:var(--panel2);color:var(--faint)}
+.badge.dim{opacity:.42;text-decoration:line-through;text-decoration-thickness:1px}
+.plan-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:14px;padding-top:14px;border-top:1px solid var(--border)}
+.plan-row .plan-meta{font-size:12px;color:var(--faint);line-height:1.45}
+.plan-row select{width:auto;padding:7px 32px 7px 11px;font-size:12.5px;border-radius:9px}
+.plan-row .spacer{flex:1}
+.block-note{font-size:12px;color:var(--faint);line-height:1.55;margin-top:10px;display:flex;gap:7px;align-items:flex-start}
+.block-note .ic{margin-top:2px;color:var(--amber)}
+.model.locked{opacity:.86}
+.model.locked .model-desc,.model.locked .model-nums{opacity:.62}
+.lock-panel{display:flex;gap:10px;align-items:flex-start;margin-top:13px;font-size:12.5px;line-height:1.55;
+  color:var(--amber);background:rgba(251,191,36,.08);border:1px solid rgba(251,191,36,.28);border-radius:11px;padding:10px 13px}
+.lock-panel .ic{margin-top:1px}
+.plan-hint{font-size:11.5px;color:var(--faint)}
+.your-plan{font-size:12px;color:var(--teal);line-height:1.55;margin-top:9px;display:flex;gap:7px;align-items:flex-start}
+.your-plan .ic{margin-top:2px}
+
+/* ---------- responsive ---------- */
+@media (max-width:1080px){
+  .content{padding:24px 22px 56px}
+  .grid-2{grid-template-columns:1fr}
+  .check-list{grid-template-columns:1fr}
+  .first-req .grid-fr{grid-template-columns:1fr}
+}
+@media (max-width:860px){
+  .sidebar{transform:translateX(-102%);box-shadow:var(--shadow);width:262px}
+  .sidebar.open{transform:none}
+  .main{margin-left:0}
+  #hamburger{display:inline-flex}
+  .topbar{padding:11px 16px;gap:10px}
+  .content{padding:20px 16px 52px}
+  .crumb .crumb-root,.crumb .sep{display:none}
+  .base-chip .eyebrow{display:none}
+  .base-chip .mono{max-width:132px}
+  .topbar .chat-btn span{display:none}
+  .topbar .chat-btn{padding:9px 11px}
+  h2{font-size:22px}.hero h2{font-size:23px}
+  .hero{padding:22px 20px}
+  .form-row{grid-template-columns:1fr}
+  .connect-grid{grid-template-columns:1fr}
+  .connect-actions{min-width:0}
+  .model-grid,.skill-grid{grid-template-columns:1fr}
+  .cards{grid-template-columns:repeat(auto-fit,minmax(146px,1fr))}
+  .account-actions{margin-left:0;width:100%}
+  .toolbar select,.toolbar input{flex:1;min-width:0}
+  .search-wrap{max-width:none}
+  .login-card{padding:30px 24px 26px}
+  #toasts{right:14px;bottom:14px;left:14px;max-width:none}
+  th,td{padding:11px 12px}
+}
+@media (prefers-reduced-motion: reduce){
+  *,*::before,*::after{animation-duration:.001s!important;animation-iteration-count:1!important;transition-duration:.001s!important}
+}
 </style>
 </head>
 <body>
-<div id="login" style="display:none">
-  <h2>gemini-web2api</h2>
-  <p class="sub">Enter the admin key to open the dashboard.</p>
-  <label>Admin key</label>
-  <input id="adminKeyInput" type="password" placeholder="sk-... or admin key" autocomplete="off">
-  <div style="height:12px"></div>
-  <button class="btn" onclick="doLogin()" style="width:100%">Open dashboard</button>
-  <p class="sub" id="loginError" style="color:var(--red);margin-top:10px"></p>
-</div>
-<div id="app" style="display:none">
-  <div class="sidebar">
-    <h1>gemini-<span>web2api</span></h1>
-    <nav>
-      <a href="/chat" style="display:block;padding:10px 20px;color:var(--accent);font-size:14px">Chat &nearr;</a>
-      <a href="/docs" style="display:block;padding:10px 20px;color:var(--accent);font-size:14px">API Docs &amp; Playground &nearr;</a>
-      <button data-page="overview" class="active" onclick="showPage('overview')">Overview</button>
-      <button data-page="accounts" onclick="showPage('accounts')">Accounts</button>
-      <button data-page="skills" onclick="showPage('skills')">Skills</button>
-      <button data-page="keys" onclick="showPage('keys')">API Keys</button>
-      <button data-page="models" onclick="showPage('models')">Models</button>
-      <button data-page="logs" onclick="showPage('logs')">Request Log</button>
-      <button data-page="diagnostics" onclick="showPage('diagnostics')">Diagnostics</button>
-      <button data-page="audit" onclick="showPage('audit')">Audit Log</button>
-      <button data-page="config" onclick="showPage('config')">Config</button>
-    </nav>
-    <div style="padding:16px 20px;color:var(--muted);font-size:12px" id="sideStatus">—</div>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <linearGradient id="gwGrad" x1="0" y1="0" x2="24" y2="24" gradientUnits="userSpaceOnUse"><stop stop-color="#4f8cff"/><stop offset=".55" stop-color="#9b72f2"/><stop offset="1" stop-color="#2dd4bf"/></linearGradient>
+  </defs>
+  <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 2c.7 5.8 4.2 9.3 10 10-5.8.7-9.3 4.2-10 10-.7-5.8-4.2-9.3-10-10C7.8 11.3 11.3 7.8 12 2z"/></symbol>
+  <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="7" height="7" rx="2"/><rect x="13.5" y="3.5" width="7" height="7" rx="2"/><rect x="3.5" y="13.5" width="7" height="7" rx="2"/><rect x="13.5" y="13.5" width="7" height="7" rx="2"/></symbol>
+  <symbol id="i-users" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M3 20c.6-3.2 2.9-5 6-5s5.4 1.8 6 5"/><path d="M16 5.2a3.5 3.5 0 0 1 0 5.9M18.5 15.3c1.4.8 2.3 2.3 2.6 4.7"/></symbol>
+  <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="15.5" r="4.5"/><path d="m11.2 12.3 8.3-8.3M16.5 7l3 3M13.8 9.7l2.2 2.2"/></symbol>
+  <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2.5"/><rect x="9.5" y="9.5" width="5" height="5" rx="1.2"/><path d="M9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/></symbol>
+  <symbol id="i-wand" viewBox="0 0 24 24"><path d="m5 19 9.5-9.5M14 4.5l.6 1.9 1.9.6-1.9.6L14 9.5l-.6-1.9-1.9-.6 1.9-.6zM19 10l.4 1.3 1.3.4-1.3.4L19 13.5l-.4-1.4-1.3-.4 1.3-.4zM8.5 3l.4 1.2 1.2.4-1.2.4L8.5 6.2 8.1 5 6.9 4.6l1.2-.4z"/></symbol>
+  <symbol id="i-activity" viewBox="0 0 24 24"><path d="M3 12h4l2.5-6.5 4 13L16 12h5"/></symbol>
+  <symbol id="i-pulse" viewBox="0 0 24 24"><path d="M12 20.5S4 15.6 4 9.8A4.6 4.6 0 0 1 12 6.6a4.6 4.6 0 0 1 8 3.2c0 5.8-8 10.7-8 10.7z"/><path d="M6.5 12h2.5l1.2-2.4 2 4.4 1.2-2h4.1"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3.5 5 6v5.5c0 4.4 2.9 7.4 7 9 4.1-1.6 7-4.6 7-9V6z"/><path d="m9 11.8 2.2 2.2 4-4.2"/></symbol>
+  <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M5 7h9M18 7h1M5 12h3M12 12h7M5 17h11M20 17h-1"/><circle cx="16" cy="7" r="2.2"/><circle cx="10" cy="12" r="2.2"/><circle cx="18" cy="17" r="2.2"/></symbol>
+  <symbol id="i-chat" viewBox="0 0 24 24"><path d="M20.5 12a8.5 8.5 0 0 1-12.4 7.5L3.5 21l1.6-4.4A8.5 8.5 0 1 1 20.5 12z"/><path d="M8.5 11h.01M12 11h.01M15.5 11h.01"/></symbol>
+  <symbol id="i-book" viewBox="0 0 24 24"><path d="M5 4.5A1.5 1.5 0 0 1 6.5 3H19v15H6.5A1.5 1.5 0 0 0 5 19.5z"/><path d="M5 19.5A1.5 1.5 0 0 1 6.5 18H19v3H6.5A1.5 1.5 0 0 1 5 19.5zM9 7.5h6"/></symbol>
+  <symbol id="i-ext" viewBox="0 0 24 24"><path d="M7 17 17 7M9 7h8v8"/></symbol>
+  <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14M14 6.5 19.5 12 14 17.5"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11.5" height="11.5" rx="2.5"/><path d="M5.5 15H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v.5"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m4.5 12.5 5 5 10-11"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 4 2.8 19.5h18.4z"/><path d="M12 10v4.5M12 17.2h.01"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.8h.01"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5 5l1.6 1.6M17.4 17.4 19 19M19 5l-1.6 1.6M6.6 17.4 5 19"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 15.5A8.5 8.5 0 0 1 8.5 4a8.5 8.5 0 1 0 11.5 11.5z"/></symbol>
+  <symbol id="i-logout" viewBox="0 0 24 24"><path d="M14 4h3.5A1.5 1.5 0 0 1 19 5.5v13a1.5 1.5 0 0 1-1.5 1.5H14M4 12h11M11.5 8l4 4-4 4"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.6M20.5 3.5v4.5H16"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20.5 20.5-4.6-4.6"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3.5v11M7.5 10.5 12 15l4.5-4.5M4 19.5h16"/></symbol>
+  <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 14.5v-11M7.5 8 12 3.5 16.5 8M4 19.5h16"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-zap" viewBox="0 0 24 24"><path d="M13 2.5 4.5 13.5H11l-1 8 8.5-11H12z"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5.5l3.5 2"/></symbol>
+  <symbol id="i-hash" viewBox="0 0 24 24"><path d="M9.5 3.5 7.5 20.5M16.5 3.5l-2 17M4 8.5h17M3 15.5h17"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3"/></symbol>
+  <symbol id="i-eyeoff" viewBox="0 0 24 24"><path d="M4 4l16 16M10 6.2A9.6 9.6 0 0 1 12 6c6 0 9.5 6 9.5 6a17 17 0 0 1-3 3.6M6.6 8A16.4 16.4 0 0 0 2.5 12S6 18 12 18c1.3 0 2.5-.3 3.5-.7M9.9 9.9a3 3 0 0 0 4.2 4.2"/></symbol>
+  <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
+  <symbol id="i-chev" viewBox="0 0 24 24"><path d="m6 9.5 6 6 6-6"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9.5 7V4.5A1.5 1.5 0 0 1 11 3h2a1.5 1.5 0 0 1 1.5 1.5V7M6.5 7l1 13h9l1-13M10 11.5v5M14 11.5v5"/></symbol>
+  <symbol id="i-edit" viewBox="0 0 24 24"><path d="M15.5 4.5a2.1 2.1 0 0 1 3 3L8 18l-4.2 1.2L5 15z"/><path d="m13.5 6.5 3 3"/></symbol>
+  <symbol id="i-cookie" viewBox="0 0 24 24"><path d="M20.5 12.5A8.5 8.5 0 1 1 11.5 3.5a3.2 3.2 0 0 0 3.7 3.7 3.2 3.2 0 0 0 5.3 5.3z"/><path d="M8.5 10h.01M13 15.5h.01M8 16h.01M15.5 11h.01"/></symbol>
+  <symbol id="i-puzzle" viewBox="0 0 24 24"><path d="M9.5 4a2.3 2.3 0 0 1 4.4.8c.3.9 1.2 1.2 2 1.2H20v5.2a2.3 2.3 0 1 0 0 4.4V20h-4.4a2.3 2.3 0 1 1-4.4 0H6.5v-4.4a2.3 2.3 0 1 0 0-4.4V6h4.2c.8 0 1.4-.4 1.5-1.1A2.3 2.3 0 0 0 9.5 4z" transform="translate(-1.2 0)"/></symbol>
+  <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="m7 9 3 3-3 3M12.5 15.5H17"/></symbol>
+  <symbol id="i-route" viewBox="0 0 24 24"><circle cx="6" cy="19" r="2.6"/><circle cx="18" cy="5" r="2.6"/><path d="M8.6 19H15a3.5 3.5 0 0 0 0-7H9a3.5 3.5 0 0 1 0-7h1.4"/></symbol>
+  <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2.5"/><circle cx="8.5" cy="9.5" r="1.6"/><path d="m4 17.5 5-5 3.5 3.5 3-3 4.5 4.5"/></symbol>
+  <symbol id="i-video" viewBox="0 0 24 24"><rect x="3" y="5.5" width="13" height="13" rx="2.5"/><path d="m16 10.5 5-3v9l-5-3M9 9.8l4 2.2-4 2.2z"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="9.5" rx="2.5"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5M12 14.5v2"/></symbol>
+  <symbol id="i-crown" viewBox="0 0 24 24"><path d="m4 17.5-1-9 5.5 4L12 5l3.5 7.5 5.5-4-1 9z"/><path d="M4.5 20.5h15"/></symbol>
+  <symbol id="i-gauge" viewBox="0 0 24 24"><path d="M4 19a9.5 9.5 0 1 1 16 0"/><path d="m12 14.5 4-4.5"/><circle cx="12" cy="14.5" r="1.4"/></symbol>
+</svg>
+
+<!-- ================= login ================= -->
+<div id="login">
+  <button class="icon-btn login-theme" onclick="toggleTheme()" title="Switch theme" aria-label="Switch theme"><svg class="ic theme-ic"><use href="#i-sun"/></svg></button>
+  <div class="login-card">
+    <div class="login-brand">
+      <div class="logo-tile"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="url(#gwGrad)" d="M12 2c.7 5.8 4.2 9.3 10 10-5.8.7-9.3 4.2-10 10-.7-5.8-4.2-9.3-10-10C7.8 11.3 11.3 7.8 12 2z"/></svg></div>
+      <div class="wordmark">Gemweb<span class="grad-text">2api</span></div>
+      <p class="tagline">Gemini Web, as an API</p>
+    </div>
+    <label for="adminKeyInput">Admin key</label>
+    <div class="key-field">
+      <input id="adminKeyInput" type="password" placeholder="Paste your admin key" autocomplete="off" spellcheck="false">
+      <button class="icon-btn" type="button" id="loginEye" onclick="toggleKeyVisibility()" title="Show or hide the key" aria-label="Show or hide the key"><svg class="ic"><use href="#i-eye"/></svg></button>
+    </div>
+    <div id="loginError" role="alert"></div>
+    <button class="btn big" onclick="doLogin()">Open dashboard<svg class="ic sm"><use href="#i-arrow"/></svg></button>
+    <p class="login-hint">Your key is printed in the server terminal at startup as <span class="mono">Admin key: …</span> — on a fresh setup from the example config it is <span class="mono">sk-gemini</span> until you change it; otherwise the server generates one on first run. It is kept only in this browser.</p>
   </div>
+</div>
+
+<!-- ================= app ================= -->
+<div id="app" style="display:none">
+  <div class="backdrop" id="drawerBackdrop" onclick="closeDrawer()"></div>
+  <aside class="sidebar" id="sidebar">
+    <div class="brand">
+      <div class="logo-tile"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="url(#gwGrad)" d="M12 2c.7 5.8 4.2 9.3 10 10-5.8.7-9.3 4.2-10 10-.7-5.8-4.2-9.3-10-10C7.8 11.3 11.3 7.8 12 2z"/></svg></div>
+      <div>
+        <div class="wordmark">Gemweb<span class="grad-text">2api</span></div>
+        <div class="tagline">Gemini Web, as an API</div>
+      </div>
+    </div>
+    <nav aria-label="Dashboard">
+      <div class="nav-group">Workspace</div>
+      <button class="nav-item active" data-page="overview" onclick="showPage('overview')"><svg class="ic"><use href="#i-grid"/></svg>Overview</button>
+      <button class="nav-item" data-page="accounts" onclick="showPage('accounts')"><svg class="ic"><use href="#i-users"/></svg>Accounts<span class="nav-count" id="navAccountCount" style="display:none"></span></button>
+      <button class="nav-item" data-page="keys" onclick="showPage('keys')"><svg class="ic"><use href="#i-key"/></svg>API Keys</button>
+      <button class="nav-item" data-page="models" onclick="showPage('models')"><svg class="ic"><use href="#i-cpu"/></svg>Models<span class="nav-count" id="navModelCount" style="display:none"></span></button>
+      <button class="nav-item" data-page="skills" onclick="showPage('skills')"><svg class="ic"><use href="#i-wand"/></svg>Skills</button>
+      <div class="nav-group">Observe</div>
+      <button class="nav-item" data-page="logs" onclick="showPage('logs')"><svg class="ic"><use href="#i-activity"/></svg>Request Log</button>
+      <button class="nav-item" data-page="diagnostics" onclick="showPage('diagnostics')"><svg class="ic"><use href="#i-pulse"/></svg>Diagnostics</button>
+      <button class="nav-item" data-page="audit" onclick="showPage('audit')"><svg class="ic"><use href="#i-shield"/></svg>Audit Log</button>
+      <div class="nav-group">System</div>
+      <button class="nav-item" data-page="config" onclick="showPage('config')"><svg class="ic"><use href="#i-sliders"/></svg>Config</button>
+      <div class="nav-group">Open</div>
+      <a class="nav-item" href="/chat"><svg class="ic"><use href="#i-chat"/></svg>Chat<svg class="ic ext"><use href="#i-ext"/></svg></a>
+      <a class="nav-item" href="/docs"><svg class="ic"><use href="#i-book"/></svg>API Docs &amp; Playground<svg class="ic ext"><use href="#i-ext"/></svg></a>
+    </nav>
+    <div class="side-foot">
+      <div class="status-pill" id="serverPill">
+        <span class="dot-live off" id="serverDot"></span>
+        <div style="min-width:0">
+          <div class="sp-main" id="serverPillMain">Connecting…</div>
+          <div class="sp-sub" id="serverPillSub">local gateway</div>
+        </div>
+      </div>
+      <div class="side-foot-row">
+        <div class="health" id="sideHealth">Accounts<br><b>—</b></div>
+        <button class="icon-btn" onclick="toggleTheme()" title="Switch theme" aria-label="Switch theme"><svg class="ic theme-ic"><use href="#i-sun"/></svg></button>
+        <button class="icon-btn" onclick="signOut()" title="Sign out" aria-label="Sign out"><svg class="ic"><use href="#i-logout"/></svg></button>
+      </div>
+      <div id="sideStatus"></div>
+    </div>
+  </aside>
+
   <div class="main">
-    <div class="page active" id="page-overview">
-      <h2>Overview</h2><p class="sub">Request volume, error rate and latency for the selected window.</p>
+    <header class="topbar">
+      <button class="icon-btn" id="hamburger" onclick="openDrawer()" aria-label="Open navigation"><svg class="ic"><use href="#i-menu"/></svg></button>
+      <div class="crumb"><span class="crumb-root">Gemweb2api</span><span class="sep">/</span><b id="crumbPage">Overview</b></div>
+      <div class="spacer"></div>
+      <div class="base-chip" title="OpenAI-compatible base URL">
+        <span class="eyebrow">Base URL</span>
+        <span class="mono" id="baseUrlText">/v1</span>
+        <button class="icon-btn" onclick="copyBaseUrl(this)" title="Copy base URL" aria-label="Copy base URL"><svg class="ic sm"><use href="#i-copy"/></svg></button>
+      </div>
+      <a class="btn ghost chat-btn" href="/chat"><svg class="ic sm"><use href="#i-chat"/></svg><span>Open chat</span></a>
+    </header>
+    <div class="content">
+
+    <!-- ============ overview ============ -->
+    <section class="page active" id="page-overview">
+      <div class="hero">
+        <svg class="hero-spark" viewBox="0 0 24 24" aria-hidden="true"><path fill="url(#gwGrad)" d="M12 2c.7 5.8 4.2 9.3 10 10-5.8.7-9.3 4.2-10 10-.7-5.8-4.2-9.3-10-10C7.8 11.3 11.3 7.8 12 2z"/></svg>
+        <div class="eyebrow" id="heroEyebrow">Overview</div>
+        <h2 id="heroTitle" style="margin-top:8px">Your Gemini gateway</h2>
+        <p class="sub" id="heroSub">One local, OpenAI-compatible endpoint in front of your signed-in Gemini accounts — requests, errors and latency at a glance.</p>
+        <div class="hero-meta" id="heroMeta"></div>
+      </div>
+      <div class="notice" id="updateNotice" style="display:none"></div>
+      <div class="notice" id="routingNotice" style="display:none"></div>
       <div class="toolbar">
-        <select id="statWindow" onchange="loadOverview()">
+        <select id="statWindow" onchange="loadOverview()" aria-label="Statistics window">
           <option value="1h">Last hour</option>
           <option value="24h" selected>Last 24 hours</option>
           <option value="7d">Last 7 days</option>
         </select>
-        <button class="btn ghost" onclick="loadOverview()">Refresh</button>
+        <button class="btn ghost" onclick="loadOverview()"><svg class="ic sm"><use href="#i-refresh"/></svg>Refresh</button>
+        <span class="grow"></span>
+        <span class="hint-text" id="overviewUpdated" style="margin:0"></span>
       </div>
-      <div class="notice" id="updateNotice" style="display:none"></div>
-      <div class="notice" id="routingNotice" style="display:none"></div>
       <div class="cards" id="statCards"></div>
-      <h3 style="margin-bottom:8px">Requests by model</h3>
-      <table><thead><tr><th>Model</th><th>Requests</th></tr></thead><tbody id="byModel"></tbody></table>
-      <div style="height:16px"></div>
-      <h3 style="margin-bottom:8px">Requests by account</h3>
-      <table><thead><tr><th>Account</th><th>Requests</th></tr></thead><tbody id="byAccount"></tbody></table>
-    </div>
-    <div class="page" id="page-accounts">
-      <h2>Accounts</h2><p class="sub">Each Gemini account has its own cookies. Requests rotate across healthy accounts; failed accounts cool down automatically. Cookies are stored locally and never shown in full.</p>
+      <div class="quick">
+        <button class="quick-card" onclick="showPage('accounts')">
+          <span class="tile-ic"><svg class="ic"><use href="#i-users"/></svg></span>
+          <span><span class="q-title">Connect an account</span><div class="q-sub">Capture browser cookies in one click</div></span>
+          <svg class="ic sm q-arrow"><use href="#i-arrow"/></svg>
+        </button>
+        <button class="quick-card" onclick="downloadExtension()">
+          <span class="tile-ic violet"><svg class="ic"><use href="#i-puzzle"/></svg></span>
+          <span><span class="q-title">Download extension</span><div class="q-sub">Import cookies from Chrome or Edge</div></span>
+          <svg class="ic sm q-arrow"><use href="#i-download"/></svg>
+        </button>
+        <a class="quick-card" href="/chat">
+          <span class="tile-ic teal"><svg class="ic"><use href="#i-chat"/></svg></span>
+          <span><span class="q-title">Open chat</span><div class="q-sub">Try a model right in the browser</div></span>
+          <svg class="ic sm q-arrow"><use href="#i-ext"/></svg>
+        </a>
+        <a class="quick-card" href="/chat#image">
+          <span class="tile-ic violet"><svg class="ic"><use href="#i-image"/></svg></span>
+          <span><span class="q-title">Create image</span><div class="q-sub">Nano Banana 3 — generate and edit</div></span>
+          <svg class="ic sm q-arrow"><use href="#i-ext"/></svg>
+        </a>
+        <a class="quick-card" href="/chat#video">
+          <span class="tile-ic teal"><svg class="ic"><use href="#i-video"/></svg></span>
+          <span><span class="q-title">Create video</span><div class="q-sub">Gemini Omni 1.2 Flash, with audio</div></span>
+          <svg class="ic sm q-arrow"><use href="#i-ext"/></svg>
+        </a>
+        <button class="quick-card" onclick="copyBaseUrl(this)">
+          <span class="tile-ic"><svg class="ic"><use href="#i-terminal"/></svg></span>
+          <span><span class="q-title">Copy base URL</span><div class="q-sub mono" id="quickBaseUrl">/v1</div></span>
+          <svg class="ic sm q-arrow"><use href="#i-copy"/></svg>
+        </button>
+      </div>
+      <div class="card first-req" id="firstRequest" style="display:none;margin-bottom:16px">
+        <div class="grid-fr">
+          <div>
+            <div class="tile-ic" style="width:44px;height:44px;border-radius:14px;margin-bottom:14px"><svg class="ic lg"><use href="#i-zap"/></svg></div>
+            <h3 style="font-size:17px">Send your first request</h3>
+            <p class="sub" style="margin-top:6px">Nothing has hit the gateway in this window yet. Paste this into PowerShell — swap in an API key from the API Keys page — or just open the chat.</p>
+            <div class="form-actions">
+              <a class="btn small" href="/chat"><svg class="ic sm"><use href="#i-chat"/></svg>Open chat</a>
+              <button class="btn ghost small" onclick="showPage('keys')"><svg class="ic sm"><use href="#i-key"/></svg>Create a key</button>
+            </div>
+          </div>
+          <div class="code-block">
+            <div class="code-bar"><span>PowerShell</span><button class="copy-btn" onclick="copyText(document.getElementById('firstRequestCode').textContent,this,'Snippet copied')"><svg class="ic sm"><use href="#i-copy"/></svg>Copy</button></div>
+            <pre id="firstRequestCode"></pre>
+          </div>
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="card pad0">
+          <div class="card-head"><div><h3><span class="tile-ic" style="width:30px;height:30px;border-radius:9px"><svg class="ic sm"><use href="#i-cpu"/></svg></span>Requests by model</h3></div></div>
+          <div class="bar-list" id="byModel"></div>
+        </div>
+        <div class="card pad0">
+          <div class="card-head"><div><h3><span class="tile-ic violet" style="width:30px;height:30px;border-radius:9px"><svg class="ic sm"><use href="#i-users"/></svg></span>Requests by account</h3></div></div>
+          <div class="bar-list" id="byAccount"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============ accounts ============ -->
+    <section class="page" id="page-accounts">
+      <div class="page-head">
+        <div class="eyebrow">Workspace</div>
+        <h2 style="margin-top:7px">Accounts</h2>
+        <p class="sub">Each Gemini account has its own cookies. Requests rotate across healthy accounts; failed accounts cool down automatically. Cookies are stored locally and never shown in full.</p>
+      </div>
       <div class="notice" id="accountNotice" style="display:none"></div>
-      <table><thead><tr><th>Label</th><th>Status</th><th>Requests</th><th>Errors</th><th>Tokens</th><th>Active now</th><th>Last used</th><th>Cookie</th><th>Actions</th></tr></thead><tbody id="accountRows"></tbody></table>
-      <h3 style="margin:20px 0 4px">Add account</h3>
-      <div class="form-row">
-        <div><label>Label</label><input id="accLabel" placeholder="e.g. Personal"></div>
-        <div><label>Auth user index (optional)</label><input id="accAuthUser" placeholder="0, 1, 2…"></div>
+      <div class="stack">
+        <div class="card connect">
+          <div class="connect-grid">
+            <div>
+              <div class="section-title" style="margin-bottom:4px">
+                <span class="tile-ic" style="width:42px;height:42px;border-radius:13px"><svg class="ic lg"><use href="#i-cookie"/></svg></span>
+                <div><h3 style="font-size:17px">Connect a Gemini account</h3>
+                <p class="sub">No copy-paste, no DevTools.</p></div>
+              </div>
+              <p class="sub">Capture reads the signed-in Chrome / Edge / Brave profile on this machine. It only works when the server runs on the same computer as your browser, and the browser must be signed in to Google. On another machine, use the extension instead.</p>
+              <div class="steps">
+                <span class="step"><b>1</b>Sign in to gemini.google.com</span>
+                <span class="step"><b>2</b>Capture cookies</span>
+                <span class="step"><b>3</b>Send requests</span>
+              </div>
+            </div>
+            <div class="connect-actions">
+              <button class="btn" id="captureBtn" onclick="captureCookies()"><svg class="ic sm"><use href="#i-zap"/></svg>Capture cookies automatically</button>
+              <button class="btn ghost" onclick="downloadExtension()"><svg class="ic sm"><use href="#i-download"/></svg>Download extension</button>
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <div class="toolbar" style="margin-bottom:11px">
+            <h3>Account pool</h3>
+            <span class="badge grey" id="accountPoolBadge" style="display:none"></span>
+            <span class="grow"></span>
+            <button class="btn ghost small" onclick="loadAccounts()"><svg class="ic sm"><use href="#i-refresh"/></svg>Refresh</button>
+          </div>
+          <div class="account-list" id="accountRows"></div>
+        </div>
+
+        <details class="fold" id="addAccountFold">
+          <summary>
+            <span class="tile-ic"><svg class="ic"><use href="#i-plus"/></svg></span>
+            <span><h3>Add account manually</h3><p class="sub" style="font-size:12.5px">Paste a cookie string, or point at a cookie file on the server.</p></span>
+            <svg class="ic chev"><use href="#i-chev"/></svg>
+          </summary>
+          <div class="fold-body">
+            <div class="form-row" style="margin-top:14px">
+              <div><label>Label</label><input id="accLabel" placeholder="e.g. Personal"></div>
+              <div><label>Auth user index (optional)</label><input id="accAuthUser" placeholder="0, 1, 2…"></div>
+            </div>
+            <label>Cookie string (SAPISID=…; __Secure-1PSID=… — modern Google sessions are fine; old SID/HSID/APISID are optional)</label>
+            <textarea id="accCookie" rows="3" class="mono" placeholder="Paste the gemini.google.com cookie string here" spellcheck="false"></textarea>
+            <label>…or cookie file path on the server (optional)</label>
+            <input id="accCookieFile" class="mono" placeholder="C:\Users\you\gemweb2api\cookie.txt" spellcheck="false">
+            <div class="form-actions">
+              <button class="btn" onclick="addAccount()"><svg class="ic sm"><use href="#i-plus"/></svg>Add account</button>
+              <span class="hint-text" style="margin:0">Stored locally with restricted permissions; only a masked preview is ever shown.</span>
+            </div>
+          </div>
+        </details>
+
+        <details class="fold">
+          <summary>
+            <span class="tile-ic violet"><svg class="ic"><use href="#i-upload"/></svg></span>
+            <span><h3>Bulk import</h3><p class="sub" style="font-size:12.5px">Several accounts at once, one per line.</p></span>
+            <svg class="ic chev"><use href="#i-chev"/></svg>
+          </summary>
+          <div class="fold-body">
+            <p class="sub">One account per line: <span class="mono">label | SAPISID=…; __Secure-1PSID=…; SSID=…</span> — the label (and the " | ") is optional.</p>
+            <textarea id="bulkImport" rows="5" class="mono" placeholder="Personal | SAPISID=…; __Secure-1PSID=…; …&#10;SAPISID=…; __Secure-1PSID=…; …" spellcheck="false" style="margin-top:12px"></textarea>
+            <div class="form-actions"><button class="btn" onclick="bulkImport()"><svg class="ic sm"><use href="#i-upload"/></svg>Import accounts</button></div>
+          </div>
+        </details>
       </div>
-      <label>Cookie string (SID=…; HSID=…; SAPISID=…; __Secure-1PSID=…)</label>
-      <textarea id="accCookie" rows="3" placeholder="Paste the gemini.google.com cookie string here"></textarea>
-      <label>…or cookie file path on the server (optional)</label>
-      <input id="accCookieFile" placeholder="/path/to/cookie.txt">
-      <div style="height:12px"></div>
-      <button class="btn" onclick="addAccount()">Add account</button>
-      <h3 style="margin:20px 0 4px">Capture automatically</h3>
-      <p class="sub">Reads the signed-in Chrome / Edge / Brave profile on this machine — no copy-paste. Only works when the server runs on the same computer as your browser, and the browser must be signed in to Google.</p>
-      <button class="btn" onclick="captureCookies()">Capture cookies automatically</button>
-      <button class="btn ghost" onclick="downloadExtension()">Download extension</button>
-      <h3 style="margin:20px 0 4px">Bulk import</h3>
-      <p class="sub">One account per line: <span class="mono">label | SID=…; HSID=…; SSID=…; APISID=…; SAPISID=…; __Secure-1PSID=…</span> — the label (and the " | ") is optional.</p>
-      <textarea id="bulkImport" rows="4" placeholder="Personal | SID=…; HSID=…; …&#10;SID=…; HSID=…; …"></textarea>
-      <div style="height:12px"></div>
-      <button class="btn" onclick="bulkImport()">Import accounts</button>
-    </div>
-    <div class="page" id="page-skills">
-      <h2>Skills</h2><p class="sub">Skills are extra function tools the model can call. Built-ins: <span class="mono">web-fetch</span> (fetch a public URL) and <span class="mono">delegate</span> (run subtasks as parallel subagents). Add your own by dropping a folder with a <span class="mono">SKILL.md</span> into the server's <span class="mono">skills/</span> directory, then Reload. A chat request opts out with <span class="mono">{"skills": false}</span>.</p>
-      <div class="toolbar"><button class="btn ghost" onclick="reloadSkills()">Reload skills</button></div>
-      <table><thead><tr><th>Name</th><th>Description</th><th>Enabled</th><th>Actions</th></tr></thead><tbody id="skillRows"></tbody></table>
-      <h3 style="margin:20px 0 4px">View / edit skill</h3>
-      <p class="sub">Instructions only — skill code is never executed. Editing a built-in (web-fetch, delegate) changes its description and instructions; its execution stays in the server. Skills travel in the secret-free settings export on the Config page.</p>
-      <div class="form-row">
-        <div><label>Skill name (slug, e.g. my-skill)</label><input id="skillEditorName" placeholder="my-skill"></div>
-        <div><label>&nbsp;</label><button class="btn ghost" onclick="newSkill()">New skill template</button></div>
+    </section>
+
+    <!-- ============ skills ============ -->
+    <section class="page" id="page-skills">
+      <div class="page-head">
+        <div class="page-head-row">
+          <div>
+            <div class="eyebrow">Workspace</div>
+            <h2 style="margin-top:7px">Skills</h2>
+            <p class="sub">Skills are extra function tools the model can call. Built-ins: <span class="mono">web-fetch</span> (fetch a public URL) and <span class="mono">delegate</span> (run subtasks as parallel subagents). Add your own by dropping a folder with a <span class="mono">SKILL.md</span> into the server's <span class="mono">skills/</span> directory, then Reload. A chat request opts out with <span class="mono">{"skills": false}</span>.</p>
+          </div>
+          <button class="btn ghost" onclick="reloadSkills()"><svg class="ic sm"><use href="#i-refresh"/></svg>Reload skills</button>
+        </div>
       </div>
-      <label>SKILL.md</label>
-      <textarea id="skillEditorContent" rows="12" class="mono" placeholder="Pick View / Edit above, or start a new skill."></textarea>
-      <div style="height:12px"></div>
-      <button class="btn" onclick="saveSkill()">Save skill</button>
-      <span class="sub" id="skillNotice"></span>
-    </div>
-    <div class="page" id="page-keys">
-      <h2>API Keys</h2><p class="sub">Keys are shown once when created — only a hash is stored. Use them as <span class="mono">Authorization: Bearer &lt;key&gt;</span> for /v1/*.</p>
-      <div class="notice" id="keyNotice" style="display:none"></div>
-      <table><thead><tr><th>Name</th><th>Prefix</th><th>Requests</th><th>Last used</th><th>Controls</th><th>Status</th><th>Actions</th></tr></thead><tbody id="keyRows"></tbody></table>
-      <h3 style="margin:20px 0 4px" id="keyFormTitle">Create key</h3>
-      <p class="sub">Optional controls for dashboard keys (config and admin keys are never limited): leave a field empty for no limit. Model allowlist is comma-separated; empty means every model.</p>
-      <div class="form-row">
-        <div><label>Name</label><input id="keyName" placeholder="e.g. cherry-studio"></div>
-        <div><label>Allowed models (comma-separated, empty = all)</label><input id="keyModels" placeholder="gemini-4-neon, gemini-3.8-flash"></div>
-        <div><label>Requests per minute</label><input id="keyRpm" type="number" min="1" placeholder="unlimited"></div>
-        <div><label>Daily request budget</label><input id="keyDaily" type="number" min="1" placeholder="unlimited"></div>
-        <div><label>Expires at</label><input id="keyExpires" type="datetime-local"></div>
-        <div><label>Enabled</label><select id="keyEnabled"><option value="true">true</option><option value="false">false</option></select></div>
+      <div class="stack">
+        <div class="skill-grid" id="skillRows"></div>
+        <div class="card" id="skillEditorCard">
+          <div class="section-title">
+            <span class="tile-ic violet"><svg class="ic"><use href="#i-edit"/></svg></span>
+            <div><h3>View / edit skill</h3>
+            <p class="sub">Instructions only — skill code is never executed.</p></div>
+          </div>
+          <p class="sub" style="font-size:13px">Editing a built-in (web-fetch, delegate) changes its description and instructions; its execution stays in the server. Skills travel in the secret-free settings export on the Config page.</p>
+          <div class="form-row" style="margin-top:6px;align-items:end">
+            <div><label>Skill name (slug, e.g. my-skill)</label><input id="skillEditorName" class="mono" placeholder="my-skill" spellcheck="false"></div>
+            <div><label>&nbsp;</label><button class="btn ghost" onclick="newSkill()"><svg class="ic sm"><use href="#i-plus"/></svg>New skill template</button></div>
+          </div>
+          <label>SKILL.md</label>
+          <textarea id="skillEditorContent" rows="12" class="mono" placeholder="Pick View / Edit above, or start a new skill." spellcheck="false"></textarea>
+          <div class="form-actions">
+            <button class="btn" onclick="saveSkill()"><svg class="ic sm"><use href="#i-check"/></svg>Save skill</button>
+            <span class="sub" id="skillNotice" style="font-size:13px"></span>
+          </div>
+        </div>
       </div>
-      <div style="height:12px"></div>
-      <button class="btn" id="keySaveBtn" onclick="createKey()">Create key</button>
-      <button class="btn ghost" id="keyCancelBtn" style="display:none" onclick="cancelKeyEdit()">Cancel edit</button>
-      <h3 style="margin:20px 0 4px">Change admin key</h3>
-      <p class="sub">Takes effect immediately and is saved so it survives restarts (config file when one is in use, otherwise the server's admin key file). You will be asked to log in again with the new key.</p>
-      <div class="form-row"><div><label>New admin key</label><input id="newAdminKey" type="password" placeholder="Enter a new admin key" autocomplete="off"></div></div>
-      <div style="height:12px"></div>
-      <button class="btn" onclick="changeAdminKey()">Change admin key</button>
-    </div>
-    <div class="page" id="page-models">
-      <h2>Models</h2><p class="sub">Latest Gemini models with their full context windows. Prompts are never truncated — oversize prompts fail with a clear error.</p>
-      <table><thead><tr><th>Model</th><th>Description</th><th>Context</th><th>Max output</th><th>Input</th><th>Base URL</th></tr></thead><tbody id="modelRows"></tbody></table>
-    </div>
-    <div class="page" id="page-logs">
-      <h2>Request Log</h2><p class="sub">Every /v1/* and /v1beta/* request, newest first.</p>
+    </section>
+
+    <!-- ============ api keys ============ -->
+    <section class="page" id="page-keys">
+      <div class="page-head">
+        <div class="eyebrow">Workspace</div>
+        <h2 style="margin-top:7px">API Keys</h2>
+        <p class="sub">Keys are shown once when created — only a hash is stored. Use them as <span class="mono">Authorization: Bearer &lt;key&gt;</span> for /v1/*.</p>
+      </div>
+      <div id="keyNotice" style="display:none"></div>
+      <div class="stack">
+        <div class="card pad0">
+          <div class="card-head">
+            <div><h3><span class="tile-ic" style="width:30px;height:30px;border-radius:9px"><svg class="ic sm"><use href="#i-key"/></svg></span>Your keys</h3>
+            <p class="sub">Config and admin keys are never limited and are not listed here.</p></div>
+            <button class="btn ghost small" onclick="loadKeys()"><svg class="ic sm"><use href="#i-refresh"/></svg>Refresh</button>
+          </div>
+          <div class="table-wrap">
+            <table><thead><tr><th>Name</th><th>Key</th><th>Requests</th><th>Last used</th><th>Controls</th><th>Status</th><th style="text-align:right">Actions</th></tr></thead><tbody id="keyRows"></tbody></table>
+          </div>
+        </div>
+
+        <div class="card" id="keyFormCard">
+          <div class="section-title">
+            <span class="tile-ic"><svg class="ic"><use href="#i-plus"/></svg></span>
+            <div><h3 id="keyFormTitle">Create key</h3>
+            <p class="sub">Optional controls for dashboard keys — leave a field empty for no limit.</p></div>
+          </div>
+          <p class="sub" style="font-size:13px">Model allowlist is comma-separated; empty means every model.</p>
+          <div class="form-row" style="margin-top:6px">
+            <div><label>Name</label><input id="keyName" placeholder="e.g. cherry-studio"></div>
+            <div><label>Allowed models (comma-separated, empty = all)</label><input id="keyModels" class="mono" placeholder="gemini-4-neon, gemini-3.8-flash" spellcheck="false"></div>
+            <div><label>Requests per minute</label><input id="keyRpm" type="number" min="1" placeholder="unlimited"></div>
+            <div><label>Daily request budget</label><input id="keyDaily" type="number" min="1" placeholder="unlimited"></div>
+            <div><label>Expires at</label><input id="keyExpires" type="datetime-local"></div>
+            <div><label>Enabled</label><select id="keyEnabled"><option value="true">Enabled</option><option value="false">Disabled</option></select></div>
+          </div>
+          <div class="form-actions">
+            <button class="btn" id="keySaveBtn" onclick="createKey()">Create key</button>
+            <button class="btn ghost" id="keyCancelBtn" style="display:none" onclick="cancelKeyEdit()">Cancel edit</button>
+          </div>
+        </div>
+
+        <div class="card security">
+          <div class="section-title">
+            <span class="tile-ic"><svg class="ic"><use href="#i-shield"/></svg></span>
+            <div><h3>Change admin key</h3>
+            <p class="sub">Security — the key that unlocks this dashboard and /admin/*.</p></div>
+          </div>
+          <p class="sub" style="font-size:13px">Takes effect immediately and is saved so it survives restarts (config file when one is in use, otherwise the server's admin key file). You will be asked to log in again with the new key.</p>
+          <div class="form-row" style="margin-top:6px">
+            <div><label>New admin key</label>
+              <div class="key-field">
+                <input id="newAdminKey" type="password" placeholder="Enter a new admin key" autocomplete="off" spellcheck="false">
+                <button class="icon-btn" type="button" onclick="toggleFieldVisibility('newAdminKey',this)" title="Show or hide" aria-label="Show or hide the new admin key"><svg class="ic"><use href="#i-eye"/></svg></button>
+              </div>
+            </div>
+          </div>
+          <div class="form-actions"><button class="btn ghost" onclick="changeAdminKey()"><svg class="ic sm"><use href="#i-key"/></svg>Change admin key</button></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============ models ============ -->
+    <section class="page" id="page-models">
+      <div class="page-head">
+        <div class="eyebrow">Workspace</div>
+        <h2 style="margin-top:7px">Models</h2>
+        <p class="sub">Chat with the full context window, images from Nano Banana, and video from Gemini Omni — one key, one base URL. Prompts are never truncated; oversize prompts fail with a clear error.</p>
+      </div>
+      <div class="card" style="padding:14px 16px;margin-bottom:16px;display:flex;align-items:center;gap:13px;flex-wrap:wrap">
+        <span class="tile-ic teal"><svg class="ic"><use href="#i-terminal"/></svg></span>
+        <div style="flex:1;min-width:180px">
+          <div class="eyebrow">OpenAI-compatible base URL</div>
+          <div class="mono" id="modelsBaseUrl" style="font-size:13.5px;margin-top:3px">/v1</div>
+        </div>
+        <button class="btn ghost small" onclick="copyBaseUrl(this)"><svg class="ic sm"><use href="#i-copy"/></svg>Copy base URL</button>
+        <a class="btn ghost small" href="/docs"><svg class="ic sm"><use href="#i-book"/></svg>API docs</a>
+      </div>
       <div class="toolbar">
-        <select id="logStatus" onchange="loadLogs()"><option value="">All statuses</option><option value="2xx">2xx</option><option value="4xx">4xx</option><option value="5xx">5xx</option></select>
-        <input id="logPath" placeholder="Filter path…" oninput="loadLogs()">
-        <button class="btn ghost" onclick="loadLogs()">Refresh</button>
+        <div class="search-wrap">
+          <svg class="ic sm"><use href="#i-search"/></svg>
+          <input id="modelSearch" placeholder="Search models — neon, flash, image…" oninput="renderModels()" spellcheck="false">
+        </div>
+        <span class="badge grey" id="modelCountBadge" style="display:none"></span>
+        <span class="grow"></span>
+        <button class="btn ghost small" onclick="loadModels()"><svg class="ic sm"><use href="#i-refresh"/></svg>Refresh</button>
       </div>
-      <table><thead><tr><th>Time</th><th>Method</th><th>Path</th><th>Model</th><th>Account</th><th>Status</th><th>Latency</th></tr></thead><tbody id="logRows"></tbody></table>
-    </div>
-    <div class="page" id="page-config">
-      <h2>Config</h2><p class="sub">Runtime settings. Changes apply to new requests; restart to change host/port.</p>
-      <pre class="log" id="configView">{}</pre>
-      <div style="height:12px"></div>
-      <label>Default model</label><input id="cfgDefaultModel">
-      <label>Load-balancing strategy</label>
-      <select id="cfgStrategy"><option value="round_robin">round_robin</option><option value="lru">lru</option><option value="affinity">affinity (same key+user → same account)</option></select>
-      <label>Max concurrent requests per account (0 = unlimited)</label><input id="cfgConcurrency" type="number" min="0">
-      <label>Seconds to wait for a free account before 503</label><input id="cfgQueueTimeout" type="number" min="0">
-      <label>Check GitHub for a newer release (never auto-updates)</label>
-      <select id="cfgUpdateCheck"><option value="false">false</option><option value="true">true</option></select>
-      <label>Temporary chats (don't save to account history)</label>
-      <select id="cfgTemp"><option value="false">false</option><option value="true">true</option></select>
-      <div style="height:12px"></div>
-      <button class="btn" onclick="saveConfig()">Save config</button>
-      <h3 style="margin:24px 0 4px">Settings export / import</h3>
-      <p class="sub">Safe config, SKILL.md skills and presets only — never cookies, accounts, API keys, the admin key, or logs. There is deliberately no secret backup. IP allowlist / CORS origins are settings, so check them before importing someone else's bundle.</p>
+      <div class="toolbar" style="margin-bottom:20px">
+        <div class="tabs" id="modelTabs" role="tablist" aria-label="Model kind">
+          <button class="tab active" data-kind="all" onclick="setModelKind('all')">All<span class="nav-count" id="tabCountAll"></span></button>
+          <button class="tab" data-kind="chat" onclick="setModelKind('chat')"><svg class="ic sm"><use href="#i-chat"/></svg>Chat<span class="nav-count" id="tabCountChat"></span></button>
+          <button class="tab" data-kind="image" onclick="setModelKind('image')"><svg class="ic sm"><use href="#i-image"/></svg>Image<span class="nav-count" id="tabCountImage"></span></button>
+          <button class="tab" data-kind="video" onclick="setModelKind('video')"><svg class="ic sm"><use href="#i-video"/></svg>Video<span class="nav-count" id="tabCountVideo"></span></button>
+        </div>
+        <span class="grow"></span>
+        <a class="btn ghost small" href="/chat#image"><svg class="ic sm"><use href="#i-image"/></svg>Create image</a>
+        <a class="btn ghost small" href="/chat#video"><svg class="ic sm"><use href="#i-video"/></svg>Create video</a>
+      </div>
+      <div id="modelRows"></div>
+      <div class="card honest-note">
+        <span class="tile-ic amber"><svg class="ic"><use href="#i-info"/></svg></span>
+        <div>
+          <h3 style="margin-bottom:5px">What actually runs, honestly</h3>
+          <p><b>Nano Banana 3</b> needs a signed-in Gemini account in the pool, and image limits, resolutions and counts vary by Google plan. <b>Gemini Omni video</b> needs a paid Google AI plan in the Gemini app. The <b>Veo 3.1</b> tiers live in Flow and the Gemini API and may not be reachable through Gemini Web cookies at all — if so, the gateway returns a clear error naming that, never a fabricated video. Live generation depends on your account and plan, so your own machine is the real test.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============ request log ============ -->
+    <section class="page" id="page-logs">
+      <div class="page-head">
+        <div class="eyebrow">Observe</div>
+        <h2 style="margin-top:7px">Request Log</h2>
+        <p class="sub">Every /v1/* and /v1beta/* request, newest first.</p>
+      </div>
       <div class="toolbar">
-        <button class="btn ghost" onclick="exportSettings()">Export settings (JSON)</button>
-        <input type="file" id="settingsFile" accept=".json,application/json" style="width:auto">
-        <button class="btn" onclick="importSettings()">Import settings</button>
+        <select id="logStatus" onchange="loadLogs()" aria-label="Filter by status">
+          <option value="">All statuses</option><option value="2xx">2xx — success</option><option value="4xx">4xx — client error</option><option value="5xx">5xx — server error</option>
+        </select>
+        <div class="search-wrap">
+          <svg class="ic sm"><use href="#i-search"/></svg>
+          <input id="logPath" placeholder="Filter path…  e.g. chat/completions" oninput="loadLogs()" spellcheck="false">
+        </div>
+        <span class="grow"></span>
+        <span class="hint-text" id="logCount" style="margin:0"></span>
+        <button class="btn ghost small" onclick="loadLogs()"><svg class="ic sm"><use href="#i-refresh"/></svg>Refresh</button>
       </div>
-      <p class="sub" id="settingsNotice"></p>
-      <p class="sub">Prometheus metrics: <span class="mono">GET /admin/metrics</span> with the admin key. OpenAPI: <a href="/openapi.json">/openapi.json</a>.</p>
-    </div>
-    <div class="page" id="page-diagnostics">
-      <h2>Diagnostics</h2><p class="sub">The same redacted report as <span class="mono">py -m gemini_web2api_extended doctor</span> — counts and booleans only, no cookies or key values, and browser cookie databases are never opened.</p>
+      <div class="card pad0">
+        <div class="table-wrap">
+          <table><thead><tr><th>Time</th><th>Method</th><th>Path</th><th>Model</th><th>Account</th><th>Status</th><th style="text-align:right">Latency</th></tr></thead><tbody id="logRows"></tbody></table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============ diagnostics ============ -->
+    <section class="page" id="page-diagnostics">
+      <div class="page-head">
+        <div class="eyebrow">Observe</div>
+        <h2 style="margin-top:7px">Diagnostics</h2>
+        <p class="sub">The same redacted report as <span class="mono">py -m gemini_web2api_extended doctor</span> — counts and booleans only, no cookies or key values, and browser cookie databases are never opened.</p>
+      </div>
       <div class="toolbar">
-        <button class="btn" onclick="loadDiagnostics()">Run diagnostics</button>
-        <label style="margin:0"><input type="checkbox" id="diagNetwork" checked style="width:auto"> probe gemini.google.com</label>
+        <button class="btn" id="diagRunBtn" onclick="loadDiagnostics()"><svg class="ic sm"><use href="#i-pulse"/></svg>Run diagnostics</button>
+        <label class="check-line"><input type="checkbox" id="diagNetwork" checked> probe gemini.google.com</label>
       </div>
-      <div class="notice" id="diagWarnings" style="display:none"></div>
-      <pre class="log" id="diagView">Not run yet.</pre>
-    </div>
-    <div class="page" id="page-audit">
-      <h2>Audit Log</h2><p class="sub">Admin changes (accounts, keys, config field names, skills, imports), newest first. Values of secrets are never recorded.</p>
-      <div class="toolbar"><button class="btn ghost" onclick="loadAudit()">Refresh</button></div>
-      <table><thead><tr><th>Time</th><th>Event</th><th>Detail</th></tr></thead><tbody id="auditRows"></tbody></table>
+      <div class="notice warn" id="diagWarnings" style="display:none"></div>
+      <div class="stack">
+        <div class="card pad0" id="diagCard">
+          <div class="diag-summary" id="diagSummary">
+            <span class="tile-ic"><svg class="ic"><use href="#i-pulse"/></svg></span>
+            <div><h3>Health checks</h3><p class="sub" style="font-size:12.5px">Config, storage, port, accounts, browsers and reachability.</p></div>
+          </div>
+          <div id="diagChecks"><div class="empty"><div class="empty-ic"><svg class="ic lg"><use href="#i-pulse"/></svg></div><h3>Not run yet</h3><p>Run diagnostics to check the whole setup in one pass.</p></div></div>
+        </div>
+        <details class="fold">
+          <summary>
+            <span class="tile-ic"><svg class="ic"><use href="#i-terminal"/></svg></span>
+            <span><h3>Raw report</h3><p class="sub" style="font-size:12.5px">The exact redacted JSON — safe to paste into a bug report.</p></span>
+            <svg class="ic chev"><use href="#i-chev"/></svg>
+          </summary>
+          <div class="fold-body">
+            <div class="form-actions" style="margin:14px 0 12px">
+              <button class="btn ghost small" onclick="copyText(document.getElementById('diagView').textContent,this,'Report copied')"><svg class="ic sm"><use href="#i-copy"/></svg>Copy JSON</button>
+            </div>
+            <pre class="log" id="diagView">Not run yet.</pre>
+          </div>
+        </details>
+      </div>
+    </section>
+
+    <!-- ============ audit ============ -->
+    <section class="page" id="page-audit">
+      <div class="page-head">
+        <div class="page-head-row">
+          <div>
+            <div class="eyebrow">Observe</div>
+            <h2 style="margin-top:7px">Audit Log</h2>
+            <p class="sub">Admin changes (accounts, keys, config field names, skills, imports), newest first. Values of secrets are never recorded.</p>
+          </div>
+          <button class="btn ghost" onclick="loadAudit()"><svg class="ic sm"><use href="#i-refresh"/></svg>Refresh</button>
+        </div>
+      </div>
+      <div class="card pad0">
+        <div class="table-wrap">
+          <table><thead><tr><th>Time</th><th>Event</th><th>Detail</th></tr></thead><tbody id="auditRows"></tbody></table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============ config ============ -->
+    <section class="page" id="page-config">
+      <div class="page-head">
+        <div class="eyebrow">System</div>
+        <h2 style="margin-top:7px">Config</h2>
+        <p class="sub">Runtime settings. Changes apply to new requests; restart to change host/port.</p>
+      </div>
+      <div class="stack">
+        <div class="grid-2">
+          <div class="card">
+            <div class="section-title">
+              <span class="tile-ic"><svg class="ic"><use href="#i-cpu"/></svg></span>
+              <div><h3>General</h3><p class="sub">Defaults for requests that don't say otherwise.</p></div>
+            </div>
+            <label>Default model</label><input id="cfgDefaultModel" class="mono" spellcheck="false" placeholder="gemini-4-neon">
+            <label>Temporary chats (don't save to account history)</label>
+            <select id="cfgTemp"><option value="false">Off — normal chats</option><option value="true">On — temporary chats</option></select>
+            <label>Check GitHub for a newer release (never auto-updates)</label>
+            <select id="cfgUpdateCheck"><option value="false">Off</option><option value="true">On — notify only</option></select>
+          </div>
+          <div class="card">
+            <div class="section-title">
+              <span class="tile-ic violet"><svg class="ic"><use href="#i-route"/></svg></span>
+              <div><h3>Account routing</h3><p class="sub">How requests spread across the pool.</p></div>
+            </div>
+            <label>Load-balancing strategy</label>
+            <select id="cfgStrategy">
+              <option value="round_robin">round_robin — take turns</option>
+              <option value="lru">lru — least recently used</option>
+              <option value="affinity">affinity (same key+user → same account)</option>
+            </select>
+            <div class="form-row">
+              <div><label>Max concurrent per account (0 = unlimited)</label><input id="cfgConcurrency" type="number" min="0"></div>
+              <div><label>Seconds to wait for a free account before 503</label><input id="cfgQueueTimeout" type="number" min="0"></div>
+            </div>
+            <p class="hint-text">Affinity keeps a conversation on one Google account, which usually means steadier context and fewer surprises.</p>
+          </div>
+        </div>
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+          <button class="btn" onclick="saveConfig()"><svg class="ic sm"><use href="#i-check"/></svg>Save config</button>
+          <span class="hint-text" style="margin:0">Applies to new requests straight away — no restart needed for these fields.</span>
+        </div>
+
+        <div class="card">
+          <div class="section-title">
+            <span class="tile-ic teal"><svg class="ic"><use href="#i-terminal"/></svg></span>
+            <div style="flex:1"><h3>Effective config</h3><p class="sub">Read-only, secrets redacted by the server.</p></div>
+            <button class="btn ghost small" onclick="copyText(document.getElementById('configView').textContent,this,'Config copied')"><svg class="ic sm"><use href="#i-copy"/></svg>Copy JSON</button>
+          </div>
+          <pre class="log" id="configView">{}</pre>
+          <p class="hint-text" style="margin-top:12px">Prometheus metrics: <span class="mono">GET /admin/metrics</span> with the admin key. OpenAPI: <a href="/openapi.json">/openapi.json</a>.</p>
+        </div>
+
+        <div class="card">
+          <div class="section-title">
+            <span class="tile-ic"><svg class="ic"><use href="#i-shield"/></svg></span>
+            <div><h3>Settings export / import</h3><p class="sub">Move a setup between machines — without any secrets.</p></div>
+          </div>
+          <p class="sub" style="font-size:13px">Safe config, SKILL.md skills and presets only — never cookies, accounts, API keys, the admin key, or logs. There is deliberately no secret backup. IP allowlist / CORS origins are settings, so check them before importing someone else's bundle.</p>
+          <div class="toolbar" style="margin:16px 0 0">
+            <button class="btn ghost" onclick="exportSettings()"><svg class="ic sm"><use href="#i-download"/></svg>Export settings (JSON)</button>
+            <input type="file" id="settingsFile" accept=".json,application/json" style="width:auto;flex:1;min-width:190px">
+            <button class="btn" onclick="importSettings()"><svg class="ic sm"><use href="#i-upload"/></svg>Import settings</button>
+          </div>
+          <p class="sub" id="settingsNotice" style="margin-top:12px;font-size:13px"></p>
+        </div>
+      </div>
+    </section>
     </div>
   </div>
 </div>
+
+<div id="toasts" aria-live="polite"></div>
+<div class="modal-back" id="confirmBack" role="dialog" aria-modal="true" aria-labelledby="confirmTitle">
+  <div class="modal">
+    <span class="tile-ic red"><svg class="ic lg"><use href="#i-alert"/></svg></span>
+    <h3 id="confirmTitle">Are you sure?</h3>
+    <p class="sub" id="confirmBody"></p>
+    <div class="modal-actions">
+      <button class="btn ghost" id="confirmCancel">Cancel</button>
+      <button class="btn danger-solid" id="confirmOk">Delete</button>
+    </div>
+  </div>
+</div>
+
 <script>
 let ADMIN_KEY = localStorage.getItem('gw2a_admin_key') || '';
+let STATUS = null, ACCOUNTS = [], MODELS_LIST = [], SKILLS_LIST = [];
+const PAGE_TITLES = {overview:'Overview', accounts:'Accounts', keys:'API Keys', models:'Models',
+  skills:'Skills', logs:'Request Log', diagnostics:'Diagnostics', audit:'Audit Log', config:'Config'};
+
 function headers(){ return {'Authorization':'Bearer '+ADMIN_KEY,'Content-Type':'application/json'}; }
 async function api(path, opts){
   const res = await fetch(path, Object.assign({headers: headers()}, opts||{}));
   if(res.status===401){ localStorage.removeItem('gw2a_admin_key'); showLogin('Admin key rejected — try again.'); throw new Error('unauthorized'); }
   return res.json();
 }
+function esc(s){ return String(s==null?'':s).replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+function icon(name, cls){ return '<svg class="ic'+(cls?' '+cls:'')+'" aria-hidden="true"><use href="#i-'+name+'"/></svg>'; }
+function baseUrl(){ return location.origin + '/v1'; }
+function num(n){ return Number(n||0).toLocaleString(); }
+function fmtCompact(n){
+  n = Number(n||0); if(!n) return '—';
+  if(n >= 1000000){ const v = n/1000000; return (Math.round(v*100)/100).toString().replace(/\.0+$/,'') + 'M'; }
+  if(n >= 1000){ const v = n/1000; return (Math.round(v*10)/10).toString().replace(/\.0$/,'') + 'K'; }
+  return String(n);
+}
+function fmtTime(ts){ if(!ts) return '—'; return new Date(ts*1000).toLocaleString(); }
+function fmtAgo(ts){
+  if(!ts) return 'never';
+  const s = Math.max(0, Date.now()/1000 - ts);
+  if(s < 60) return 'just now';
+  if(s < 3600) return Math.floor(s/60) + ' min ago';
+  if(s < 86400) return Math.floor(s/3600) + ' h ago';
+  if(s < 604800) return Math.floor(s/86400) + ' d ago';
+  return new Date(ts*1000).toLocaleDateString();
+}
+function fmtUptime(s){
+  s = Number(s||0);
+  if(s < 3600) return Math.max(1, Math.floor(s/60)) + ' min';
+  if(s < 86400) return (Math.floor(s/3600)) + ' h ' + Math.floor((s%3600)/60) + ' min';
+  return Math.floor(s/86400) + ' d ' + Math.floor((s%86400)/3600) + ' h';
+}
+function badge(status){
+  const map={active:'green',cooldown:'amber',disabled:'grey',error:'red',revoked:'red',expired:'amber'};
+  return '<span class="badge '+(map[status]||'grey')+'"><span class="dot"></span>'+esc(status)+'</span>';
+}
+function skeletons(n, lines){
+  let out = '';
+  for(let i=0;i<n;i++){
+    out += '<div class="skel">';
+    for(let j=0;j<(lines||3);j++) out += '<div class="line" style="width:'+[46,78,62,88][j%4]+'%"></div>';
+    out += '</div>';
+  }
+  return out;
+}
+function emptyState(ic, title, body, action){
+  return '<div class="empty"><div class="empty-ic">'+icon(ic,'lg')+'</div><h3>'+esc(title)+'</h3><p>'+esc(body)+'</p>'+(action||'')+'</div>';
+}
+
+/* ---------- theme ---------- */
+function applyThemeIcons(){
+  const light = document.documentElement.getAttribute('data-theme') === 'light';
+  document.querySelectorAll('.theme-ic use').forEach(u=>u.setAttribute('href', light ? '#i-moon' : '#i-sun'));
+}
+function toggleTheme(){
+  const next = document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+  document.documentElement.setAttribute('data-theme', next);
+  try{ localStorage.setItem('gw2a_theme', next); }catch(e){}
+  applyThemeIcons();
+}
+
+/* ---------- toasts, copy, confirm ---------- */
+function toast(title, body, kind){
+  const kinds = {ok:['pass','check'], err:['fail','x'], warn:['warn','alert'], info:['info','info']};
+  const k = kinds[kind||'ok'] || kinds.ok;
+  const el = document.createElement('div');
+  el.className = 'toast';
+  el.innerHTML = '<span class="check-ic '+k[0]+'">'+icon(k[1])+'</span><div style="min-width:0"><b>'+esc(title)+'</b>'
+    + (body ? '<span>'+esc(body)+'</span>' : '') + '</div>';
+  document.getElementById('toasts').appendChild(el);
+  setTimeout(()=>{ el.classList.add('out'); setTimeout(()=>el.remove(), 230); }, kind==='err' ? 5200 : 3400);
+}
+async function copyText(text, btn, label){
+  try{
+    if(navigator.clipboard && window.isSecureContext !== false) await navigator.clipboard.writeText(text);
+    else{
+      const ta = document.createElement('textarea');
+      ta.value = text; ta.style.position='fixed'; ta.style.opacity='0';
+      document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove();
+    }
+    toast(label || 'Copied to clipboard', String(text).length <= 64 ? text : '');
+    if(btn){
+      const old = btn.innerHTML;
+      if(btn.classList.contains('icon-btn') || btn.classList.contains('copy-btn')){
+        btn.innerHTML = icon('check','sm') + (btn.classList.contains('copy-btn') ? 'Copied' : '');
+        setTimeout(()=>{ btn.innerHTML = old; }, 1600);
+      }
+    }
+  }catch(e){ toast('Copy failed', 'Select the text and copy it manually.', 'err'); }
+}
+function copyBaseUrl(btn){ copyText(baseUrl(), btn, 'Base URL copied'); }
+let _confirmResolve = null;
+function confirmAction(title, body, okLabel){
+  return new Promise(resolve=>{
+    _confirmResolve = resolve;
+    document.getElementById('confirmTitle').textContent = title;
+    document.getElementById('confirmBody').textContent = body;
+    document.getElementById('confirmOk').textContent = okLabel || 'Delete';
+    document.getElementById('confirmBack').classList.add('show');
+    document.getElementById('confirmCancel').focus();
+  });
+}
+function closeConfirm(value){
+  document.getElementById('confirmBack').classList.remove('show');
+  if(_confirmResolve){ const r = _confirmResolve; _confirmResolve = null; r(value); }
+}
+document.getElementById('confirmOk').addEventListener('click', ()=>closeConfirm(true));
+document.getElementById('confirmCancel').addEventListener('click', ()=>closeConfirm(false));
+document.getElementById('confirmBack').addEventListener('click', e=>{ if(e.target.id==='confirmBack') closeConfirm(false); });
+document.addEventListener('keydown', e=>{
+  if(e.key === 'Escape'){ closeConfirm(false); closeDrawer(); }
+  if(e.key === 'Enter' && document.activeElement && document.activeElement.id === 'adminKeyInput') doLogin();
+});
+
+/* Delegated actions for server-rendered rows: ids and names travel in
+   escaped data attributes, never interpolated into inline JS. */
+document.addEventListener('click', e=>{
+  const t = e.target.closest('[data-act]'); if(!t) return;
+  const id = t.dataset.id || '', act = t.dataset.act;
+  if(act==='copy') copyText(t.dataset.copy || '', t, t.dataset.label || 'Copied to clipboard');
+  else if(act==='renew-account') renewAccount(id);
+  else if(act==='toggle-account') toggleAccount(id, t.dataset.val === 'true');
+  else if(act==='delete-account') deleteAccount(id, t.dataset.name);
+  else if(act==='edit-key') editKey(id);
+  else if(act==='revoke-key') revokeKey(id, t.dataset.val === 'true');
+  else if(act==='delete-key') deleteKey(id, t.dataset.name);
+  else if(act==='view-skill') viewSkill(id);
+  else if(act==='toggle-skill') toggleSkill(id, t.dataset.val === 'true');
+  else if(act==='goto') showPage(id);
+  else if(act==='copy-example'){ const m = MODELS_LIST.find(x=>x.id===id); if(m) copyText(modelExample(m), t, 'Example request copied'); }
+});
+
+document.addEventListener('change', e=>{
+  const t = e.target.closest('[data-plan-for]'); if(!t) return;
+  setPlanOverride(t.dataset.planFor, t.value, t);
+});
+
+/* ---------- shell ---------- */
+function openDrawer(){
+  document.getElementById('sidebar').classList.add('open');
+  document.getElementById('drawerBackdrop').classList.add('show');
+}
+function closeDrawer(){
+  document.getElementById('sidebar').classList.remove('open');
+  document.getElementById('drawerBackdrop').classList.remove('show');
+}
 function showLogin(msg){
   document.getElementById('app').style.display='none';
-  document.getElementById('login').style.display='block';
-  if(msg) document.getElementById('loginError').textContent = msg;
+  const login = document.getElementById('login');
+  login.style.display='flex';
+  const err = document.getElementById('loginError');
+  if(msg){ err.innerHTML = icon('alert','sm') + '<span>'+esc(msg)+'</span>'; err.classList.add('show'); }
+  else { err.classList.remove('show'); err.textContent=''; }
+  setTimeout(()=>{ const i=document.getElementById('adminKeyInput'); if(i) i.focus(); }, 40);
 }
 function showApp(){
   document.getElementById('login').style.display='none';
   document.getElementById('app').style.display='block';
+  ['baseUrlText','quickBaseUrl','modelsBaseUrl'].forEach(id=>{ const el=document.getElementById(id); if(el) el.textContent = baseUrl(); });
+  document.getElementById('statCards').innerHTML = skeletons(6, 3);
   loadOverview(); loadAccounts(); loadSkills(); loadKeys(); loadModels(); loadLogs(); loadConfig(); loadStatus();
 }
-async function loadSkills(){
-  try{
-    const list = await api('/admin/skills');
-    document.getElementById('skillRows').innerHTML = list.map(s=>
-      '<tr><td class="mono">'+esc(s.name)+'</td><td>'+esc(s.description||'')+'</td><td>'+(s.enabled?badge('active'):badge('disabled'))+'</td><td>'
-      +'<button class="btn ghost" onclick="viewSkill(\''+esc(s.name)+'\')">View / Edit</button> '
-      +'<button class="btn ghost" onclick="toggleSkill(\''+esc(s.name)+'\','+(!s.enabled)+')">'+(s.enabled?'Disable':'Enable')+'</button></td></tr>'
-    ).join('') || '<tr><td colspan="4">No skills loaded.</td></tr>';
-  }catch(e){}
+function signOut(){
+  localStorage.removeItem('gw2a_admin_key');
+  ADMIN_KEY = '';
+  document.getElementById('adminKeyInput').value = '';
+  showLogin();
+  toast('Signed out', 'The admin key was removed from this browser.', 'info');
 }
-async function toggleSkill(name, enabled){ await api('/admin/skills/'+encodeURIComponent(name), {method:'PATCH', body: JSON.stringify({enabled: enabled})}); loadSkills(); }
-async function reloadSkills(){ await api('/admin/skills/reload', {method:'POST', body: JSON.stringify({})}); loadSkills(); }
+function toggleFieldVisibility(id, btn){
+  const input = document.getElementById(id);
+  const show = input.type === 'password';
+  input.type = show ? 'text' : 'password';
+  if(btn) btn.innerHTML = icon(show ? 'eyeoff' : 'eye');
+  input.focus();
+}
+function toggleKeyVisibility(){ toggleFieldVisibility('adminKeyInput', document.getElementById('loginEye')); }
 async function doLogin(){
   ADMIN_KEY = document.getElementById('adminKeyInput').value.trim();
-  if(!ADMIN_KEY) return;
+  if(!ADMIN_KEY){ showLogin('Enter the admin key first — it is printed in the server terminal.'); return; }
   try{ await api('/admin/status'); localStorage.setItem('gw2a_admin_key', ADMIN_KEY); showApp(); }
   catch(e){ /* login error shown by api() */ }
 }
 function showPage(name){
   document.querySelectorAll('.page').forEach(p=>p.classList.remove('active'));
   document.getElementById('page-'+name).classList.add('active');
-  document.querySelectorAll('.sidebar button').forEach(b=>b.classList.toggle('active', b.dataset.page===name));
+  document.querySelectorAll('.sidebar .nav-item[data-page]').forEach(b=>b.classList.toggle('active', b.dataset.page===name));
+  document.getElementById('crumbPage').textContent = PAGE_TITLES[name] || name;
+  closeDrawer();
+  window.scrollTo({top:0});
   if(name==='overview') loadOverview();
   if(name==='accounts') loadAccounts();
   if(name==='skills') loadSkills();
@@ -5465,92 +8812,301 @@ function showPage(name){
   if(name==='diagnostics') loadDiagnostics();
   if(name==='audit') loadAudit();
 }
-function fmtTime(ts){ if(!ts) return '—'; return new Date(ts*1000).toLocaleString(); }
-function badge(status){
-  const map={active:'green',cooldown:'amber',disabled:'grey',error:'red'};
-  return '<span class="badge '+(map[status]||'grey')+'">'+status+'</span>';
-}
 async function loadStatus(){
-  try{ const s = await api('/admin/status');
+  try{
+    const s = await api('/admin/status');
+    STATUS = s;
     document.getElementById('sideStatus').textContent = 'v'+s.version+' · '+s.accounts+' account(s) · default '+s.default_model;
-  }catch(e){}
+    document.getElementById('serverDot').className = 'dot-live' + (s.accounts && !s.healthy_accounts ? ' warn' : '');
+    document.getElementById('serverPillMain').textContent = 'Gateway online';
+    document.getElementById('serverPillSub').textContent = 'v'+s.version+' · '+location.host+' · up '+fmtUptime(s.uptime_sec);
+    document.getElementById('sideHealth').innerHTML = 'Accounts healthy<br><b>'
+      + esc(s.healthy_accounts)+'/'+esc(s.accounts)+'</b>'
+      + (s.active_requests ? ' · '+esc(s.active_requests)+' in flight' : '');
+    const nav = document.getElementById('navAccountCount');
+    nav.style.display = s.accounts ? '' : 'none'; nav.textContent = s.accounts;
+    return s;
+  }catch(e){
+    document.getElementById('serverDot').className = 'dot-live bad';
+    document.getElementById('serverPillMain').textContent = 'Gateway unreachable';
+    return null;
+  }
+}
+
+/* ---------- overview ---------- */
+function card(label, value, hint, ic, tone){
+  return '<div class="stat"><div class="stat-top"><div class="label">'+esc(label)+'</div>'
+    + (ic ? '<span class="tile-ic '+(tone||'')+'">'+icon(ic)+'</span>' : '') + '</div>'
+    + '<div class="value">'+value+'</div><div class="hint">'+hint+'</div></div>';
+}
+function barRows(rows, nameOf, emptyTitle){
+  if(!rows || !rows.length)
+    return '<div class="empty" style="padding:26px 10px"><div class="empty-ic">'+icon('activity','lg')+'</div>'
+      + '<h3>'+esc(emptyTitle)+'</h3><p>Requests will appear here as soon as the gateway serves one.</p></div>';
+  const max = Math.max.apply(null, rows.map(r=>r.requests||0).concat([1]));
+  const total = rows.reduce((a,r)=>a+(r.requests||0), 0) || 1;
+  return rows.map(r=>{
+    const name = nameOf(r);
+    return '<div class="bar-row"><div class="bar-top"><span class="bar-name mono" title="'+esc(name)+'">'+esc(name)+'</span>'
+      + '<span class="bar-num"><b>'+num(r.requests)+'</b> · '+Math.round((r.requests||0)/total*100)+'%</span></div>'
+      + '<div class="bar-track"><div class="bar-fill" style="width:'+Math.max(2, Math.round((r.requests||0)/max*100))+'%"></div></div></div>';
+  }).join('');
+}
+function firstRequestSnippet(model){
+  return '$body = @{\n'
+    + '  model    = "' + model + '"\n'
+    + '  messages = @(@{ role = "user"; content = "Hello from PowerShell" })\n'
+    + '} | ConvertTo-Json -Depth 5\n\n'
+    + 'Invoke-RestMethod -Method Post `\n'
+    + '  -Uri "' + baseUrl() + '/chat/completions" `\n'
+    + '  -Headers @{ Authorization = "Bearer YOUR_API_KEY" } `\n'
+    + '  -ContentType "application/json" -Body $body';
+}
+function renderHero(s){
+  if(!s) return;
+  const h = new Date().getHours();
+  const greet = h < 5 ? 'Up late' : h < 12 ? 'Good morning' : h < 17 ? 'Good afternoon' : 'Good evening';
+  document.getElementById('heroEyebrow').textContent = greet + ' · local gateway';
+  document.getElementById('heroTitle').textContent = s.accounts
+    ? (s.healthy_accounts ? 'Your Gemini gateway is online' : 'Gateway up — accounts need attention')
+    : 'One account away from an API';
+  document.getElementById('heroSub').textContent = s.accounts
+    ? 'Chat, Nano Banana images and Omni video behind one OpenAI-compatible endpoint, served by '
+      + s.healthy_accounts + ' of ' + s.accounts + ' healthy account(s) on this machine.'
+    : 'Connect a signed-in Gemini account and this machine becomes an OpenAI-compatible API for chat, images and video.';
+  const pills = [
+    '<span class="badge green"><span class="dot"></span>online · v'+esc(s.version)+'</span>',
+    '<span class="badge blue">'+icon('cpu','sm')+'default&nbsp;<span class="mono">'+esc(s.default_model)+'</span></span>',
+    '<span class="badge violet">'+icon('route','sm')+esc(s.strategy || 'round_robin')+'</span>',
+    '<span class="badge grey">'+icon('clock','sm')+'up '+esc(fmtUptime(s.uptime_sec))+'</span>'
+  ];
+  if(s.active_requests) pills.push('<span class="badge teal"><span class="dot"></span>'+esc(s.active_requests)+' in flight</span>');
+  const planText = planSummaryText(s.plans);
+  if(planText) pills.push('<span class="badge '+((s.best_plan==='pro'||s.best_plan==='ultra') ? 'violet' : 'grey')
+    + '" title="Google AI plans across the connected accounts">'+icon('crown','sm')+esc(planText)
+    + (s.best_plan ? ' · best ' + esc(PLAN_SHORT[s.best_plan] || s.best_plan) : '') + '</span>');
+  document.getElementById('heroMeta').innerHTML = pills.join('');
 }
 async function loadOverview(){
   loadUpdateAndRouting();
   try{
     const w = document.getElementById('statWindow').value;
-    const s = await api('/admin/stats?window='+w);
+    const results = await Promise.all([
+      api('/admin/stats?window='+w),
+      api('/admin/accounts').catch(()=>null),
+      MODELS_LIST.length ? Promise.resolve(null) : fetch('/v1/models', {headers: {'Authorization':'Bearer '+ADMIN_KEY}}).then(r=>r.json()).catch(()=>null)
+    ]);
+    const s = results[0];
+    if(results[1]) ACCOUNTS = results[1];
+    if(results[2] && results[2].data) MODELS_LIST = results[2].data;
+    const st = STATUS || await loadStatus();
+    renderHero(st);
+    const tokens = ACCOUNTS.reduce((a,x)=>a+Number(x.tokens||0), 0);
+    const kinds = {chat:0, image:0, video:0};
+    MODELS_LIST.forEach(m=>{ kinds[m.kind || 'chat'] = (kinds[m.kind || 'chat']||0) + 1; });
+    const windowLabel = {'1h':'in the last hour','24h':'in the last 24 hours','7d':'in the last 7 days'}[s.window] || ('in '+s.window);
     document.getElementById('statCards').innerHTML =
-      card('Requests', s.total, 'in '+s.window) +
-      card('Errors', s.errors, (s.error_rate*100).toFixed(1)+'% error rate') +
-      card('Avg latency', s.avg_latency_ms+' ms', 'max '+s.max_latency_ms+' ms');
-    document.getElementById('byModel').innerHTML = s.by_model.map(r=>'<tr><td>'+r.model+'</td><td>'+r.requests+'</td></tr>').join('') || '<tr><td colspan="2">No requests yet</td></tr>';
-    document.getElementById('byAccount').innerHTML = s.by_account.map(r=>'<tr><td>'+(r.account_id||'default')+'</td><td>'+r.requests+'</td></tr>').join('') || '<tr><td colspan="2">No requests yet</td></tr>';
+      card('Requests', num(s.total), esc(windowLabel) + (s.success!=null ? ' · '+num(s.success)+' succeeded' : ''), 'activity', '') +
+      card('Errors', num(s.errors), (s.error_rate*100).toFixed(1)+'% error rate'
+        + (s.total && !s.errors ? ' — clean window' : ''), 'alert', s.errors ? 'red' : 'green') +
+      card('Avg latency', s.total ? num(Math.round(s.avg_latency_ms))+'<span class="unit">ms</span>' : '—',
+        s.total ? 'slowest '+num(Math.round(s.max_latency_ms))+' ms' : 'no requests in this window', 'gauge', 'violet') +
+      card('Tokens', tokens ? esc(fmtCompact(tokens)) : '0',
+        tokens ? num(tokens)+' across all accounts, all time' : 'counted per account as replies land', 'hash', 'teal') +
+      card('Accounts', st ? esc(st.healthy_accounts)+'<span class="unit">/ '+esc(st.accounts)+'</span>' : '—',
+        st ? (st.accounts ? 'healthy · ' + esc(planSummaryText(st.plans) || (st.strategy||'round_robin') + ' routing')
+                          : 'none yet — capture cookies to start') : 'status unavailable', 'users', '') +
+      card('Models', MODELS_LIST.length ? num(MODELS_LIST.length) : '—',
+        MODELS_LIST.length ? kinds.chat+' chat · '+kinds.image+' image · '+kinds.video+' video'
+          + (st ? ' · '+esc(st.skills)+' skill(s) on' : '') : 'model list unavailable', 'cpu', 'violet');
+    document.getElementById('byModel').innerHTML =
+      barRows(s.by_model, r=>r.model || '(no model recorded)', 'No requests yet');
+    const labels = {};
+    ACCOUNTS.forEach(a=>{ labels[a.id] = a.label || a.id; });
+    document.getElementById('byAccount').innerHTML =
+      barRows(s.by_account, r=>labels[r.account_id] || r.account_id || 'default', 'No requests yet');
+    const first = document.getElementById('firstRequest');
+    first.style.display = s.total ? 'none' : 'block';
+    if(!s.total) document.getElementById('firstRequestCode').textContent =
+      firstRequestSnippet((st && st.default_model) || 'gemini-4-neon');
+    document.getElementById('overviewUpdated').textContent =
+      'Updated ' + new Date().toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'});
   }catch(e){}
 }
-function card(label, value, hint){ return '<div class="card"><div class="label">'+label+'</div><div class="value">'+value+'</div><div class="hint">'+hint+'</div></div>'; }
+async function loadUpdateAndRouting(){
+  try{
+    const s = await loadStatus();
+    if(s){
+      const r = document.getElementById('routingNotice');
+      r.style.display='block';
+      r.innerHTML = '<b>Routing:</b> ' + esc(s.strategy) + ' · ' + esc(s.active_requests||0) + ' request(s) in flight · max '
+        + esc(s.max_concurrency || '∞') + ' per account · ' + esc(s.healthy_accounts) + '/' + esc(s.accounts) + ' accounts healthy'
+        + (planSummaryText(s.plans) ? ' · plans: ' + esc(planSummaryText(s.plans)) : '')
+        + (s.accounts && !s.healthy_accounts ? ' — <a href="#" data-act="goto" data-id="accounts" onclick="return false">check the account pool</a>' : '')
+        + (s.accounts && s.plans && !s.best_plan
+            ? '<br><span style="color:var(--muted)">No Google AI plan detected yet, so nothing is locked — everything will simply be tried. <a href="#" data-act="goto" data-id="accounts" onclick="return false">Renew an account to re-detect, or set its plan manually</a> for accurate routing and limits.</span>' : '');
+      renderHero(s);
+    }
+  }catch(e){}
+  try{
+    const u = await api('/admin/update-check');
+    if(u.enabled && u.update_available){
+      const n = document.getElementById('updateNotice');
+      n.style.display='block';
+      n.textContent = 'A newer release (' + u.latest_version + ') is available for ' + u.repo
+        + '. Nothing was downloaded — update manually when you are ready.';
+    }
+  }catch(e){}
+}
+
+/* ---------- accounts ---------- */
+function accountState(a){
+  const cooling = a.cooldown_until && a.cooldown_until > Date.now()/1000;
+  if(a.enabled === false) return {dot:'off', pill:badge('disabled')};
+  if(cooling || a.status === 'cooldown'){
+    const left = cooling ? ' · back in ' + Math.max(1, Math.ceil((a.cooldown_until - Date.now()/1000)/60)) + ' min' : '';
+    return {dot:'warn', pill:'<span class="badge amber"><span class="dot"></span>cooldown'+esc(left)+'</span>'};
+  }
+  if(a.status === 'error') return {dot:'bad', pill:badge('error')};
+  return {dot:'', pill:badge(a.status || 'active')};
+}
 async function loadAccounts(){
+  const box = document.getElementById('accountRows');
+  if(!box.innerHTML) box.innerHTML = skeletons(2, 3);
   try{
     const list = await api('/admin/accounts');
-    document.getElementById('accountRows').innerHTML = list.map(a=>
-      '<tr><td>'+esc(a.label)+'</td><td>'+badge(a.status)+'</td><td>'+a.requests+'</td><td>'+a.errors+'</td><td>'+a.tokens+'</td><td>'+(a.active_requests||0)+'</td><td>'+fmtTime(a.last_used)+'</td><td class="mono">'+esc(a.cookie_preview||'—')+'</td><td>'
-      +'<button class="btn ghost" onclick="renewAccount(\''+a.id+'\')">Renew</button> '
-      +'<button class="btn ghost" onclick="toggleAccount(\''+a.id+'\','+(!a.enabled)+')">'+(a.enabled?'Disable':'Enable')+'</button> '
-      +'<button class="btn danger" onclick="deleteAccount(\''+a.id+'\')">Delete</button></td></tr>'
-    ).join('') || '<tr><td colspan="9">No accounts yet — add one below, or set a global cookie file in config.</td></tr>';
-  }catch(e){}
+    ACCOUNTS = list;
+    const pool = document.getElementById('accountPoolBadge');
+    if(list.length){
+      const healthy = list.filter(a=>a.enabled !== false && a.status !== 'cooldown' && a.status !== 'error'
+        && !(a.cooldown_until && a.cooldown_until > Date.now()/1000)).length;
+      pool.style.display=''; pool.className = 'badge ' + (healthy ? 'green' : 'amber');
+      pool.innerHTML = '<span class="dot"></span>' + healthy + '/' + list.length + ' healthy';
+    } else pool.style.display='none';
+    box.innerHTML = list.map(a=>{
+      const st = accountState(a);
+      const initial = (a.label || 'G').trim().charAt(0).toUpperCase() || 'G';
+      const errRate = a.requests ? Math.round(Number(a.errors||0)/Number(a.requests)*100) : 0;
+      return '<article class="account">'
+      + '<div class="account-top">'
+      +   '<span class="avatar">'+esc(initial)+'<span class="dot-live '+st.dot+'"></span></span>'
+      +   '<div style="min-width:0"><div class="account-name">'+esc(a.label || 'Unnamed account')+st.pill
+      +     (a.active_requests ? '<span class="badge teal"><span class="dot"></span>'+esc(a.active_requests)+' in flight</span>' : '')+'</div>'
+      +   '<div class="account-meta"><span class="mono" title="Masked cookie preview — the full cookie never leaves the server">'+esc(a.cookie_preview || 'cookie file')+'</span>'
+      +     (a.auth_user !== '' && a.auth_user != null ? '<span>auth user '+esc(a.auth_user)+'</span>' : '')
+      +     '<span>added '+esc(fmtAgo(a.created_at))+'</span></div></div>'
+      +   '<div class="account-actions">'
+      +     '<button class="btn ghost small" data-act="renew-account" data-id="'+esc(a.id)+'" title="Re-check the cookies, clear any cooldown, and re-detect the Google AI plan">'+icon('refresh','sm')+'Renew · re-detect plan</button>'
+      +     '<button class="btn ghost small" data-act="toggle-account" data-id="'+esc(a.id)+'" data-val="'+(!a.enabled)+'">'+(a.enabled?'Disable':'Enable')+'</button>'
+      +     '<button class="btn danger small" data-act="delete-account" data-id="'+esc(a.id)+'" data-name="'+esc(a.label||a.id)+'">'+icon('trash','sm')+'Delete</button>'
+      +   '</div></div>'
+      + '<div class="account-stats">'
+      +   miniStat('Requests', num(a.requests))
+      +   miniStat('Errors', num(a.errors) + (a.requests ? '<span style="color:var(--faint);font-size:12px;font-weight:600"> · '+errRate+'%</span>' : ''))
+      +   miniStat('Tokens', a.tokens ? esc(fmtCompact(a.tokens)) : '0')
+      +   miniStat('Active now', num(a.active_requests||0))
+      +   miniStat('Failures', num(a.failures||0))
+      +   '<div class="mini"><div class="m-label">Last used</div><div class="m-value small" title="'+esc(fmtTime(a.last_used))+'">'+esc(a.last_used ? fmtAgo(a.last_used) : 'never')+'</div></div>'
+      + '</div>'
+      + accountPlanHtml(a)
+      + (a.last_error ? '<div class="account-warn">'+icon('alert','sm')+'<span><b>Last error:</b> '+esc(String(a.last_error).slice(0,240))+'</span></div>' : '')
+      + '</article>';
+    }).join('') || ('<div class="card pad0">' + emptyState('users', 'No accounts yet',
+        'Capture cookies from your signed-in browser above, add one manually below, or set a global cookie file in config. The gateway needs at least one healthy account to answer.',
+        '<button class="btn" onclick="captureCookies()">'+icon('zap','sm')+'Capture cookies automatically</button>') + '</div>');
+  }catch(e){ box.innerHTML=''; }
 }
-function esc(s){ return String(s==null?'':s).replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+function miniStat(label, value){
+  return '<div class="mini"><div class="m-label">'+esc(label)+'</div><div class="m-value">'+value+'</div></div>';
+}
+function showAccountNotice(text){
+  const n = document.getElementById('accountNotice');
+  n.style.display='block'; n.textContent = text;
+}
 async function addAccount(){
   const body = {label: document.getElementById('accLabel').value.trim(),
     cookie: document.getElementById('accCookie').value.trim(),
     cookie_file: document.getElementById('accCookieFile').value.trim(),
     auth_user: document.getElementById('accAuthUser').value.trim()};
-  if(!body.cookie && !body.cookie_file){ alert('Provide a cookie string or a cookie file path.'); return; }
-  const res = await api('/admin/accounts', {method:'POST', body: JSON.stringify(body)});
-  document.getElementById('accountNotice').style.display='block';
-  document.getElementById('accountNotice').textContent = 'Account added: '+res.label+' ('+res.id+')';
-  document.getElementById('accCookie').value=''; loadAccounts();
+  if(!body.cookie && !body.cookie_file){ toast('Nothing to add', 'Provide a cookie string or a cookie file path.', 'warn'); return; }
+  try{
+    const res = await api('/admin/accounts', {method:'POST', body: JSON.stringify(body)});
+    if(res.error){ showAccountNotice('Could not add the account: ' + res.error.message); toast('Account not added', res.error.message, 'err'); return; }
+    showAccountNotice('Account added: '+res.label+' ('+res.id+')');
+    toast('Account added', res.label + ' joined the pool.');
+    document.getElementById('accCookie').value=''; loadAccounts(); loadStatus();
+  }catch(e){ toast('Account not added', 'See the server log for details.', 'err'); }
 }
-async function renewAccount(id){ await api('/admin/accounts/'+id+'/renew', {method:'POST'}); loadAccounts(); }
+async function renewAccount(id){
+  try{
+    const res = await api('/admin/accounts/'+encodeURIComponent(id)+'/renew', {method:'POST'});
+    if(res && res.error) toast('Renew failed', res.error.message, 'err');
+    else toast('Account renewed', 'Cookies re-checked, cooldown cleared, Google AI plan re-detected.');
+  }catch(e){ toast('Renew failed', 'See the server log.', 'err'); }
+  loadAccounts(); loadStatus(); loadModels();
+}
 async function downloadExtension(){
-  const res = await fetch('/admin/extension.zip', {headers: {'Authorization':'Bearer '+ADMIN_KEY}});
-  if(!res.ok){ alert('Extension download failed (HTTP '+res.status+').'); return; }
-  const blob = await res.blob();
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url; a.download = 'gemini-web2api-extension.zip'; a.click();
-  URL.revokeObjectURL(url);
+  try{
+    const res = await fetch('/admin/extension.zip', {headers: {'Authorization':'Bearer '+ADMIN_KEY}});
+    if(!res.ok){ toast('Extension download failed', 'HTTP '+res.status, 'err'); return; }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = 'gemini-web2api-extension.zip'; a.click();
+    URL.revokeObjectURL(url);
+    toast('Extension downloaded', 'Unzip it, then load it unpacked in chrome://extensions.');
+  }catch(e){ toast('Extension download failed', 'The server did not answer.', 'err'); }
 }
 async function bulkImport(){
   const text = document.getElementById('bulkImport').value;
-  if(!text.trim()){ alert('Paste at least one account line first.'); return; }
+  if(!text.trim()){ toast('Nothing to import', 'Paste at least one account line first.', 'warn'); return; }
   const n = document.getElementById('accountNotice');
   try{
     const res = await fetch('/admin/accounts/import', {method:'POST', headers: headers(), body: JSON.stringify({text: text})}).then(r=>r.json());
     const errs = (res.errors||[]).map(e=>'Line '+e.line+': '+e.error).join('; ');
     n.style.display='block';
     n.textContent = 'Imported '+(res.created||[]).length+' account(s).' + (errs ? ' Errors — '+errs : '');
+    toast('Imported '+(res.created||[]).length+' account(s)', errs ? 'Some lines failed — details at the top of the page.' : '', errs ? 'warn' : 'ok');
     document.getElementById('bulkImport').value='';
-    loadAccounts();
+    loadAccounts(); loadStatus();
   }catch(e){ n.style.display='block'; n.textContent='Bulk import failed — see the server log.'; }
 }
 async function captureCookies(){
   const n = document.getElementById('accountNotice');
+  const btn = document.getElementById('captureBtn');
   n.style.display='block'; n.textContent='Capturing cookies from your browser…';
+  if(btn){ btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>Capturing…'; }
   try{
     const res = await api('/admin/capture-cookies', {method:'POST', body: JSON.stringify({})});
     if(res.account){
       const v = res.validated===true ? 'signed-in check passed' : res.validated===false ? 'signed-in check failed' : 'signed-in check unknown';
       n.textContent = (res.already_exists ? 'Account already in pool: ' : 'Account added: ')+res.account.label+' ('+res.source+') — '+v;
-      loadAccounts();
+      toast(res.already_exists ? 'Already connected' : 'Account connected', res.account.label + ' · ' + v,
+        res.validated===false ? 'warn' : 'ok');
+      loadAccounts(); loadStatus();
     } else {
-      n.textContent = 'Capture failed: '+((res.error && res.error.message) || res.error || 'no complete cookie set found');
+      const msg = (res.error && res.error.message) || res.error || 'no complete cookie set found';
+      n.textContent = 'Capture failed: ' + msg;
+      toast('Capture failed', String(msg), 'err');
     }
-  }catch(e){ n.textContent='Capture failed — see the server log.'; }
+  }catch(e){ n.textContent='Capture failed — see the server log.'; toast('Capture failed', 'See the server log.', 'err'); }
+  if(btn){ btn.disabled = false; btn.innerHTML = icon('zap','sm') + 'Capture cookies automatically'; }
 }
-async function toggleAccount(id, enabled){ await api('/admin/accounts/'+id, {method:'PATCH', body: JSON.stringify({enabled: enabled})}); loadAccounts(); }
-async function deleteAccount(id){ if(!confirm('Delete this account?')) return; await api('/admin/accounts/'+id, {method:'DELETE'}); loadAccounts(); }
+async function toggleAccount(id, enabled){
+  await api('/admin/accounts/'+encodeURIComponent(id), {method:'PATCH', body: JSON.stringify({enabled: enabled})});
+  toast(enabled ? 'Account enabled' : 'Account disabled', enabled ? 'It can take requests again.' : 'It stays in the pool but takes no requests.', 'info');
+  loadAccounts(); loadStatus();
+}
+async function deleteAccount(id, name){
+  const ok = await confirmAction('Delete this account?',
+    (name ? '"' + name + '" ' : 'This account ') + 'and its stored cookies will be removed from this machine. You can reconnect it later by capturing cookies again.', 'Delete account');
+  if(!ok) return;
+  await api('/admin/accounts/'+encodeURIComponent(id), {method:'DELETE'});
+  toast('Account deleted', name || '');
+  loadAccounts(); loadStatus();
+}
+
+/* ---------- api keys ---------- */
 let loadedKeys = [], editingKeyId = null;
 function keyControlsText(k){
   const bits = [];
@@ -5560,16 +9116,38 @@ function keyControlsText(k){
   if(k.expires_at) bits.push('expires ' + fmtTime(k.expires_at));
   return bits.join(' · ') || 'unlimited';
 }
+function keyControlPills(k){
+  const pills = [];
+  if(k.allowed_models && k.allowed_models.length)
+    pills.push('<span class="badge violet" title="'+esc(k.allowed_models.join(', '))+'">'+icon('cpu','sm')
+      + (k.allowed_models.length === 1 ? esc(k.allowed_models[0]) : k.allowed_models.length + ' models') + '</span>');
+  if(k.requests_per_minute) pills.push('<span class="badge blue">'+esc(k.requests_per_minute)+'/min</span>');
+  if(k.daily_request_budget) pills.push('<span class="badge blue">'+esc(k.daily_request_budget)+'/day</span>');
+  if(k.expires_at){
+    const past = k.expires_at < Date.now()/1000;
+    pills.push('<span class="badge '+(past?'red':'amber')+'" title="'+esc(fmtTime(k.expires_at))+'">'+icon('clock','sm')
+      + (past ? 'expired' : 'expires ' + esc(new Date(k.expires_at*1000).toLocaleDateString())) + '</span>');
+  }
+  return pills.length ? '<span class="pill-row">'+pills.join('')+'</span>' : '<span class="badge grey">unlimited</span>';
+}
 async function loadKeys(){
   try{
     loadedKeys = await api('/admin/keys');
     document.getElementById('keyRows').innerHTML = loadedKeys.map(k=>
-      '<tr><td>'+esc(k.name)+'</td><td class="mono">'+k.prefix+'…</td><td>'+k.requests+'</td><td>'+fmtTime(k.last_used)+'</td><td>'+esc(keyControlsText(k))+'</td><td>'
-      +(k.revoked?badge('disabled'):(k.enabled===false?badge('disabled'):badge('active')))+'</td><td>'
-      +'<button class="btn ghost" onclick="editKey(\''+k.id+'\')">Edit controls</button> '
-      +'<button class="btn ghost" onclick="revokeKey(\''+k.id+'\','+(!k.revoked)+')">'+(k.revoked?'Unrevoke':'Revoke')+'</button> '
-      +'<button class="btn danger" onclick="deleteKey(\''+k.id+'\')">Delete</button></td></tr>'
-    ).join('') || '<tr><td colspan="7">No keys yet — create one below.</td></tr>';
+      '<tr><td><b style="font-weight:650">'+esc(k.name)+'</b></td>'
+      + '<td><span class="mono" style="color:var(--muted);background:var(--panel2);border:1px solid var(--border);padding:2px 8px;border-radius:7px">'+esc(k.prefix)+'…</span></td>'
+      + '<td>'+num(k.requests)+'</td>'
+      + '<td class="time-cell" title="'+esc(fmtTime(k.last_used))+'">'+esc(k.last_used ? fmtAgo(k.last_used) : 'never')+'</td>'
+      + '<td title="'+esc(keyControlsText(k))+'">'+keyControlPills(k)+'</td><td>'
+      + (k.revoked ? badge('revoked') : (k.enabled===false ? badge('disabled')
+          : (k.expires_at && k.expires_at < Date.now()/1000 ? badge('expired') : badge('active')))) + '</td>'
+      + '<td class="actions">'
+      + '<button class="btn ghost small" data-act="edit-key" data-id="'+esc(k.id)+'">'+icon('edit','sm')+'Controls</button>'
+      + '<button class="btn ghost small" data-act="revoke-key" data-id="'+esc(k.id)+'" data-val="'+(!k.revoked)+'">'+(k.revoked?'Unrevoke':'Revoke')+'</button>'
+      + '<button class="btn danger small" data-act="delete-key" data-id="'+esc(k.id)+'" data-name="'+esc(k.name||k.id)+'" aria-label="Delete key">'+icon('trash','sm')+'</button>'
+      + '</td></tr>'
+    ).join('') || ('<tr><td colspan="7" style="padding:0">' + emptyState('key', 'No keys yet',
+        'Create one below for each app you point at the gateway — Cherry Studio, your editor, a script — so you can limit or revoke them separately.') + '</td></tr>');
   }catch(e){}
 }
 function keyFormBody(){
@@ -5594,6 +9172,7 @@ function editKey(id){
   document.getElementById('keyEnabled').value = String(k.enabled !== false);
   document.getElementById('keyExpires').value = k.expires_at
     ? new Date((k.expires_at - new Date().getTimezoneOffset()*60)*1000).toISOString().slice(0,16) : '';
+  document.getElementById('keyFormCard').scrollIntoView({behavior:'smooth', block:'center'});
 }
 function cancelKeyEdit(){
   editingKeyId = null;
@@ -5605,46 +9184,386 @@ async function createKey(){
   const body = keyFormBody();
   const n = document.getElementById('keyNotice');
   if(editingKeyId){
-    const res = await api('/admin/keys/'+editingKeyId, {method:'PATCH', body: JSON.stringify(body)});
-    n.style.display='block';
+    const res = await api('/admin/keys/'+encodeURIComponent(editingKeyId), {method:'PATCH', body: JSON.stringify(body)});
+    n.style.display='block'; n.className = 'notice' + (res.error ? ' warn' : '');
     n.textContent = res.error ? ('Could not save: ' + res.error.message) : 'Key controls saved.';
+    if(res.error) toast('Could not save controls', res.error.message, 'err'); else toast('Key controls saved', body.name);
     if(!res.error) cancelKeyEdit();
     loadKeys(); return;
   }
   const res = await api('/admin/keys', {method:'POST', body: JSON.stringify(body)});
   n.style.display='block';
-  n.innerHTML = res.error ? esc('Could not create key: ' + res.error.message)
-    : 'Key created — copy it now, it will not be shown again:<br><span class="mono">'+esc(res.key)+'</span>';
+  if(res.error){
+    n.className = 'notice warn';
+    n.textContent = 'Could not create key: ' + res.error.message;
+    toast('Key not created', res.error.message, 'err');
+  } else {
+    n.className = 'key-reveal';
+    n.innerHTML = '<div class="kr-top"><span class="tile-ic green">'+icon('key')+'</span>'
+      + '<div style="flex:1;min-width:200px"><h3>Key created — ' + esc(body.name) + '</h3>'
+      + '<p class="sub" style="font-size:12.5px">Copy it now, it will not be shown again. Only a hash is stored, so nobody can recover it later.</p></div>'
+      + '<span class="badge amber">'+icon('alert','sm')+'shown once</span></div>'
+      + '<div class="kr-key"><span class="mono">'+esc(res.key)+'</span>'
+      + '<button class="copy-btn" data-act="copy" data-label="API key copied" data-copy="'+esc(res.key)+'">'+icon('copy','sm')+'Copy key</button></div>'
+      + '<p class="hint-text">Use it as <span class="mono">Authorization: Bearer &lt;key&gt;</span> against <span class="mono">'+esc(baseUrl())+'</span>. Lost it? Delete this key and make a new one.</p>';
+    n.scrollIntoView({behavior:'smooth', block:'center'});
+    toast('Key created', 'Copy it now — it is shown once.', 'warn');
+  }
   loadKeys();
 }
-async function revokeKey(id, revoked){ await api('/admin/keys/'+id, {method:'PATCH', body: JSON.stringify({revoked: revoked})}); loadKeys(); }
+async function revokeKey(id, revoked){
+  await api('/admin/keys/'+encodeURIComponent(id), {method:'PATCH', body: JSON.stringify({revoked: revoked})});
+  toast(revoked ? 'Key revoked' : 'Key unrevoked', revoked ? 'Apps using it will get a clear 401.' : 'It works again.', 'info');
+  loadKeys();
+}
 async function changeAdminKey(){
   const v = document.getElementById('newAdminKey').value.trim();
-  if(!v){ alert('Enter a new admin key first.'); return; }
+  if(!v){ toast('Nothing to change', 'Enter a new admin key first.', 'warn'); return; }
+  const ok = await confirmAction('Change the admin key?',
+    'The old key stops working immediately, including for the extension and any scripts that use it. You will log in again with the new key.', 'Change key');
+  if(!ok) return;
   const res = await fetch('/admin/admin-key', {method:'POST', headers: headers(), body: JSON.stringify({admin_key: v})});
   if(res.status===401){ localStorage.removeItem('gw2a_admin_key'); ADMIN_KEY=''; showLogin('Admin key rejected — try again.'); return; }
   let data = {};
   try{ data = await res.json(); }catch(e){}
-  if(!res.ok){ alert('Could not change the admin key: '+((data.error && data.error.message) || ('HTTP '+res.status))); return; }
+  if(!res.ok){ toast('Could not change the admin key', (data.error && data.error.message) || ('HTTP '+res.status), 'err'); return; }
   document.getElementById('newAdminKey').value='';
   localStorage.removeItem('gw2a_admin_key');
   ADMIN_KEY='';
   showLogin('Admin key changed. Enter the new admin key to continue.');
 }
-async function deleteKey(id){ if(!confirm('Delete this key?')) return; await api('/admin/keys/'+id, {method:'DELETE'}); loadKeys(); }
-async function loadModels(){
+async function deleteKey(id, name){
+  const ok = await confirmAction('Delete this key?',
+    (name ? '"' + name + '" ' : 'This key ') + 'will stop working immediately and cannot be recovered — only its hash was ever stored. Apps using it will need a new key.', 'Delete key');
+  if(!ok) return;
+  await api('/admin/keys/'+encodeURIComponent(id), {method:'DELETE'});
+  toast('Key deleted', name || '');
+  if(editingKeyId === id) cancelKeyEdit();
+  loadKeys();
+}
+
+/* ---------- skills ---------- */
+async function loadSkills(){
+  const box = document.getElementById('skillRows');
+  if(!box.innerHTML) box.innerHTML = skeletons(3, 3);
   try{
-    const res = await fetch('/v1/models').then(r=>r.json());
-    document.getElementById('modelRows').innerHTML = res.data.map(m=>
-      '<tr><td class="mono">'+m.id+'</td><td>'+esc(m.description||'')+'</td><td>'+(m.context_window||'').toLocaleString()+'</td><td>'+(m.max_output_tokens||'').toLocaleString()+'</td><td>'
-      +(m.supports_image!==false?'<span class="badge green">image</span> ':'')
-      +(m.supports_video!==false?'<span class="badge green">video</span> ':'')
-      +(m.supports_pdf?'<span class="badge green">pdf</span> ':'')
-      +(m.supports_audio?'<span class="badge green">audio</span> ':'')
-      +(m.supports_files?'<span class="badge green">files</span>':'')
-      +'</td><td class="mono">'+esc(m.base_url||'')+'</td></tr>'
-    ).join('');
-  }catch(e){}
+    const list = await api('/admin/skills');
+    SKILLS_LIST = list;
+    box.innerHTML = list.map(s=>{
+      const builtin = s.name === 'web-fetch' || s.name === 'delegate';
+      return '<article class="skill'+(s.enabled?'':' off')+'">'
+      + '<div class="skill-top"><span class="tile-ic '+(builtin?'violet':'teal')+'" style="width:42px;height:42px;border-radius:13px">'
+      +   icon(s.name==='delegate' ? 'users' : s.name==='web-fetch' ? 'ext' : 'wand', 'lg') + '</span>'
+      + '<div style="flex:1;min-width:0"><div class="skill-name">'+esc(s.name)+'</div>'
+      + '<div class="skill-state">'+(builtin ? 'Built-in · ' : 'Your skill · ') + (s.enabled ? 'the model can call it' : 'switched off') + '</div></div>'
+      + '<button class="switch" role="switch" aria-checked="'+!!s.enabled+'" aria-label="Enable '+esc(s.name)+'"'
+      +   ' data-act="toggle-skill" data-id="'+esc(s.name)+'" data-val="'+(!s.enabled)+'"></button></div>'
+      + '<p class="skill-desc">'+esc(s.description || 'No description in its SKILL.md yet — the model decides when to call a skill from that line, so it is worth adding one.')+'</p>'
+      + '<div class="skill-foot">'+(s.enabled ? badge('active') : badge('disabled'))+'<span style="flex:1"></span>'
+      + '<button class="btn ghost small" data-act="view-skill" data-id="'+esc(s.name)+'">'+icon('edit','sm')+'View / Edit</button></div>'
+      + '</article>';
+    }).join('') || ('<div class="card pad0" style="grid-column:1/-1">' + emptyState('wand', 'No skills loaded',
+        'Drop a folder with a SKILL.md into the server skills/ directory, or write one in the editor below, then Reload skills.') + '</div>');
+  }catch(e){ box.innerHTML=''; }
+}
+async function toggleSkill(name, enabled){
+  await api('/admin/skills/'+encodeURIComponent(name), {method:'PATCH', body: JSON.stringify({enabled: enabled})});
+  toast(enabled ? 'Skill on' : 'Skill off', name, 'info');
+  loadSkills(); loadStatus();
+}
+async function reloadSkills(){
+  await api('/admin/skills/reload', {method:'POST', body: JSON.stringify({})});
+  await loadSkills();
+  toast('Skills reloaded', SKILLS_LIST.length + ' skill(s) found on disk.');
+}
+async function viewSkill(name){
+  try{
+    const s = await api('/admin/skills/'+encodeURIComponent(name));
+    document.getElementById('skillEditorName').value = s.name;
+    document.getElementById('skillEditorContent').value = s.content || '';
+    document.getElementById('skillNotice').textContent = s.builtin ? 'Built-in skill — instructions can be edited, execution stays in the server.' : '';
+    document.getElementById('skillEditorCard').scrollIntoView({behavior:'smooth', block:'start'});
+  }catch(e){ toast('Could not open that skill', name, 'err'); }
+}
+function newSkill(){
+  const name = document.getElementById('skillEditorName').value.trim() || 'my-skill';
+  document.getElementById('skillEditorName').value = name;
+  document.getElementById('skillEditorContent').value =
+    '---\nname: ' + name + '\ndescription: What this skill does, in one line.\n---\n\n'
+    + 'You are a focused helper. Do exactly what the input asks and return only the result.\n';
+  document.getElementById('skillEditorContent').focus();
+}
+async function saveSkill(){
+  const name = document.getElementById('skillEditorName').value.trim();
+  const content = document.getElementById('skillEditorContent').value;
+  const n = document.getElementById('skillNotice');
+  if(!name || !content.trim()){ n.textContent = 'Name and SKILL.md content are both needed.'; return; }
+  const res = await fetch('/admin/skills/'+encodeURIComponent(name),
+    {method:'PUT', headers: headers(), body: JSON.stringify({content: content})}).then(r=>r.json()).catch(()=>({}));
+  n.textContent = res.error ? ('Could not save: ' + res.error.message) : ('Saved skill ' + name + '.');
+  if(res.error) toast('Skill not saved', res.error.message, 'err'); else toast('Skill saved', name);
+  loadSkills();
+}
+
+/* ---------- Google AI plans ---------- */
+const PLAN_NAMES = {free:'Free', plus:'Google AI Plus', pro:'Google AI Pro', ultra:'Google AI Ultra',
+  workspace:'Workspace', unknown:'Plan unknown'};
+const PLAN_SHORT = {free:'Free', plus:'Plus', pro:'Pro', ultra:'Ultra', workspace:'Workspace', unknown:'Unknown'};
+function planBadge(plan){
+  const p = PLAN_SHORT[plan] ? plan : 'unknown';
+  return '<span class="badge plan-'+p+'" title="Google AI plan: '+esc(PLAN_NAMES[p])+'">'
+    + ((p==='pro'||p==='ultra') ? icon('crown','sm') : icon('spark','sm')) + esc(PLAN_NAMES[p]) + '</span>';
+}
+function planSummaryText(plans){
+  if(!plans) return '';
+  return ['ultra','pro','plus','free','workspace','unknown']
+    .filter(p=>plans[p]).map(p=>plans[p]+' '+(p==='unknown' ? 'unknown' : PLAN_SHORT[p])).join(' · ');
+}
+function accountPlanHtml(a){
+  if(a.plan === undefined && a.plan_override === undefined && !a.capabilities) return '';  /* older server */
+  const plan = a.plan || 'unknown';
+  const source = {detected:'detected automatically', manual:'set by you', learned:'learned from Google\u2019s replies',
+    unknown:'not detected yet'}[a.plan_source] || '';
+  const checked = a.plan_checked_at ? 'checked ' + fmtAgo(a.plan_checked_at) : 'never checked';
+  const c = a.capabilities || null;
+  let pills = '';
+  if(c){
+    const pill = (on, ic, label, extra) => '<span class="badge '+(on?'teal':'grey dim')+'" title="'+esc(label+(on?' available on this account':' not available on this plan'))+'">'
+      + icon(ic,'sm') + esc(label + (on && extra ? ' ' + extra : '')) + '</span>';
+    pills = '<span class="pill-row">'
+      + pill(c.chat !== false, 'chat', 'Chat')
+      + pill(!!c.images, 'image', 'Images', c.max_images ? '×'+c.max_images : '')
+      + pill(!!c.video, 'video', 'Video', c.max_video_seconds ? c.max_video_seconds+'s' : '')
+      + (c.nano_banana_pro ? '<span class="badge violet">'+icon('spark','sm')+'Nano Banana Pro</span>' : '')
+      + '</span>';
+  }
+  const override = a.plan_override || 'auto';
+  const opts = [['auto','Auto — detect'],['free','Free'],['plus','Google AI Plus'],['pro','Google AI Pro'],['ultra','Google AI Ultra']]
+    .map(o=>'<option value="'+o[0]+'"'+(override===o[0]?' selected':'')+'>'+o[1]+'</option>').join('');
+  const blocks = a.capability_blocks && typeof a.capability_blocks === 'object'
+    ? Object.keys(a.capability_blocks) : [];
+  return '<div class="plan-row">' + planBadge(plan) + pills
+    + '<span class="plan-meta">' + esc([source, checked].filter(Boolean).join(' · '))
+    + (plan === 'unknown' ? '<br>Renew to re-detect, or set the plan yourself — unknown accounts still get to try.' : '')
+    + '</span><span class="spacer"></span>'
+    + '<label class="plan-meta" style="margin:0">Plan</label>'
+    + '<select data-plan-for="'+esc(a.id)+'" aria-label="Plan override for '+esc(a.label||a.id)+'" title="Manual plan override — Auto trusts detection">'+opts+'</select>'
+    + '</div>'
+    + (blocks.length ? '<div class="block-note">'+icon('lock','sm')+'<span>Google turned down '
+        + blocks.map(b=>{
+            const d = a.capability_blocks[b] || {};
+            return '<b>'+esc(String(b).replace(/_/g,' '))+'</b>' + (d.at ? ' ('+esc(fmtAgo(d.at))+')' : '')
+              + (d.reason ? ' — '+esc(String(d.reason).slice(0,140)) : '');
+          }).join('; ')
+        + '. Routing skips this account for that until a renew or plan change clears it.</span></div>' : '');
+}
+async function setPlanOverride(id, plan_override, select){
+  if(select) select.disabled = true;
+  try{
+    const res = await api('/admin/accounts/'+encodeURIComponent(id)+'/plan',
+      {method:'PATCH', body: JSON.stringify({plan_override: plan_override})});
+    if(res && res.error){ toast('Plan not saved', res.error.message, 'err'); }
+    else toast(plan_override === 'auto' ? 'Back to automatic detection' : 'Plan set to ' + (PLAN_NAMES[plan_override] || plan_override),
+      plan_override === 'auto' ? 'Renew the account to re-detect now.' : 'Routing and model locks now use this plan. Google still has the final say.');
+  }catch(e){ toast('Plan not saved', 'This server may predate plan detection — see the server log.', 'err'); }
+  loadAccounts(); loadStatus(); loadModels();
+}
+
+/* ---------- models: chat / image / video ---------- */
+let MODEL_KIND = 'all';
+const KIND_META = {
+  chat:{title:'Chat', ic:'chat', tone:'', sub:'OpenAI-compatible chat completions, tools and skills, full context window.', path:'/chat/completions'},
+  image:{title:'Image', ic:'image', tone:'violet', sub:'Nano Banana generation and editing — POST /v1/images/generations and /v1/images/edits.', path:'/images/generations'},
+  video:{title:'Video', ic:'video', tone:'teal', sub:'Gemini Omni and Veo — POST /v1/videos/generations, then poll the job.', path:'/videos/generations'}
+};
+function modelKind(m){ return (m.kind === 'image' || m.kind === 'video') ? m.kind : 'chat'; }
+function isHeroModel(m){ return m.id === 'nano-banana-3' || m.id === 'gemini-omni-1.2-flash'; }
+function setModelKind(kind){
+  MODEL_KIND = kind;
+  document.querySelectorAll('#modelTabs .tab').forEach(t=>t.classList.toggle('active', t.dataset.kind === kind));
+  renderModels();
+}
+function modelExample(m){
+  const kind = modelKind(m);
+  const body = kind === 'image'
+    ? '@{ model = "' + m.id + '"; prompt = "A glass greenhouse at golden hour, cinematic"; aspect_ratio = "16:9"; n = 1 }'
+    : kind === 'video'
+    ? '@{ model = "' + m.id + '"; prompt = "Waves rolling over black sand at dusk, slow push-in"; duration = 8; aspect_ratio = "16:9" }'
+    : '@{ model = "' + m.id + '"; messages = @(@{ role = "user"; content = "Hello" }) }';
+  return '$body = ' + body + ' | ConvertTo-Json -Depth 5\n'
+    + 'Invoke-RestMethod -Method Post -Uri "' + baseUrl() + KIND_META[kind].path + '" `\n'
+    + '  -Headers @{ Authorization = "Bearer YOUR_API_KEY" } -ContentType "application/json" -Body $body'
+    + (kind === 'video' ? '\n# Returns a job — poll GET ' + baseUrl() + '/videos/{id} until status is "succeeded".' : '');
+}
+function capPills(m){
+  const c = m.capabilities || {}, kind = modelKind(m), pills = [];
+  const add = (tone, label, title) => pills.push('<span class="badge '+tone+'"'+(title?' title="'+esc(title)+'"':'')+'>'+esc(label)+'</span>');
+  if(kind === 'chat'){
+    if(c.tools || c.skills) add('violet', 'tools + skills');
+    if(m.supports_image !== false) add('teal', 'image in');
+    if(m.supports_video !== false) add('teal', 'video in');
+    if(m.supports_pdf) add('blue', 'pdf');
+    if(m.supports_audio) add('blue', 'audio');
+    if(m.supports_files) add('blue', 'files');
+  } else if(kind === 'image'){
+    add('violet', 'generate');
+    if(c.edit) add('violet', 'edit');
+    if(c.aspect_ratios && c.aspect_ratios.length) add('grey', c.aspect_ratios.join(' · '), 'Aspect ratios');
+    if(c.max_images) add('blue', 'up to ' + c.max_images + ' images');
+    if(c.resolutions && c.resolutions.length) add('blue', c.resolutions.join(' / '));
+    if(c.transparent_background) add('teal', 'transparent');
+  } else {
+    add('teal', 'generate');
+    if(c.edit) add('teal', 'edit');
+    if(c.durations && c.durations.length)
+      add('blue', (Math.min.apply(null,c.durations) === Math.max.apply(null,c.durations)
+        ? Math.max.apply(null,c.durations) + 's'
+        : Math.min.apply(null,c.durations) + '–' + Math.max.apply(null,c.durations) + 's'), 'Durations: ' + c.durations.join(', ') + ' seconds');
+    if(c.aspect_ratios && c.aspect_ratios.length) add('grey', c.aspect_ratios.join(' · '), 'Aspect ratios');
+    if(c.resolutions && c.resolutions.length) add('blue', c.resolutions.join(' / '));
+    if(c.audio) add('violet', 'native audio');
+    if(c.image_input) add('teal', 'image in');
+  }
+  if(m.required_plan && m.required_plan !== 'free')
+    pills.push('<span class="badge amber" title="Minimum known Google AI plan">'+icon('crown','sm')+esc(PLAN_NAMES[m.required_plan] || m.required_plan)+'</span>');
+  else if(c.paid_plan)
+    add('amber', typeof c.paid_plan === 'string' && c.paid_plan.length <= 34 ? c.paid_plan : 'paid plan',
+        typeof c.paid_plan === 'string' ? c.paid_plan : 'Needs a paid Google AI plan');
+  return pills.join('');
+}
+function modelNums(m){
+  const c = m.capabilities || {}, kind = modelKind(m);
+  const cell = (label, value, title) => '<div class="mini"><div class="m-label">'+esc(label)+'</div>'
+    + '<div class="m-value" style="font-size:18px"'+(title?' title="'+esc(title)+'"':'')+'>'+value+'</div></div>';
+  if(kind === 'chat' || m.context_window)
+    return cell('Context', m.context_window ? esc(fmtCompact(m.context_window)) : '—',
+              m.context_window ? num(m.context_window) + ' tokens' : '')
+         + cell('Max output', m.max_output_tokens ? esc(fmtCompact(m.max_output_tokens)) : '—',
+              m.max_output_tokens ? num(m.max_output_tokens) + ' tokens' : '');
+  if(kind === 'image')
+    return cell('Images at once', c.max_images ? esc(c.max_images) : '1', 'Plan limits can lower this')
+         + cell('Resolution', c.resolutions && c.resolutions.length ? esc(c.resolutions[c.resolutions.length-1]) : '—',
+              c.resolutions ? c.resolutions.join(', ') : '');
+  return cell('Duration', c.durations && c.durations.length ? esc(Math.max.apply(null,c.durations))+'<span style="font-size:12px;color:var(--faint)"> s max</span>' : '—',
+            c.durations ? c.durations.join(', ') + ' seconds' : '')
+       + cell('Resolution', c.resolutions && c.resolutions.length ? esc(c.resolutions[c.resolutions.length-1]) : '—',
+            c.resolutions ? c.resolutions.join(', ') : '');
+}
+function yourPlanLine(m){
+  const best = STATUS && STATUS.best_plan;
+  if(!best || !m.plan_limits || m.plan_limits[best] === undefined) return '';
+  const l = m.plan_limits[best];
+  if(!l) return '';
+  const bits = [];
+  if(l.max_images) bits.push('up to ' + l.max_images + ' images');
+  if(l.max_video_seconds) bits.push('up to ' + l.max_video_seconds + 's of video');
+  if(l.resolutions && l.resolutions.length) bits.push(l.resolutions.join(' / '));
+  if(l.resolution) bits.push(String(l.resolution));
+  if(!bits.length) return '';
+  return '<div class="your-plan">'+icon('check','sm')+'<span>On your best connected plan ('+esc(PLAN_SHORT[best]||best)+'): '+esc(bits.join(' · '))+'.</span></div>';
+}
+function modelCard(m){
+  const kind = modelKind(m), hero = isHeroModel(m);
+  const flagship = hero || /^gemini-4/i.test(m.id);
+  const locked = m.available === false;
+  const unknownPlan = (m.available === null || m.available === undefined) && m.required_plan && m.required_plan !== 'free';
+  const isDefault = m.default_for || (kind === 'chat' && STATUS && STATUS.default_model === m.id ? 'chat' : null);
+  const name = m.display_name || m.id;
+  const badges = [];
+  if(hero) badges.push('<span class="badge plan-pro">'+icon('spark','sm')+'New</span>');
+  else if(/^gemini-4/i.test(m.id)) badges.push('<span class="badge violet">'+icon('spark','sm')+'Gemini 4</span>');
+  if(isDefault) badges.push('<span class="badge blue">'+icon('check','sm')+'default '+esc(isDefault)+'</span>');
+  if(locked) badges.push('<span class="badge amber">'+icon('lock','sm')+'Locked</span>');
+  else if(m.available === true) badges.push('<span class="badge green"><span class="dot"></span>Available</span>');
+  const notes = (m.capabilities && m.capabilities.notes) || '';
+  const tryHref = kind === 'image' ? '/chat#image' : kind === 'video' ? '/chat#video' : '/chat';
+  return '<article class="model'+(flagship?' flagship':'')+(hero?' hero-model':'')+(locked?' locked':'')+'">'
+    + '<div class="model-top"><span class="tile-ic '+KIND_META[kind].tone+'" style="width:42px;height:42px;border-radius:13px">'
+    +   (hero ? '<svg viewBox="0 0 24 24" style="width:22px;height:22px"><path fill="url(#gwGrad)" d="M12 2c.7 5.8 4.2 9.3 10 10-5.8.7-9.3 4.2-10 10-.7-5.8-4.2-9.3-10-10C7.8 11.3 11.3 7.8 12 2z"/></svg>' : icon(KIND_META[kind].ic,'lg'))
+    + '</span><div style="flex:1;min-width:0">'
+    +   (hero ? '<div class="hero-name"><span class="grad-text">'+esc(name)+'</span></div>'
+              : '<div class="model-name">'+esc(name)+'</div>')
+    +   '<div class="model-id sub-id">'+esc(m.id)+'</div>'
+    +   (badges.length ? '<div class="model-badges">'+badges.join('')+'</div>' : '')
+    + '</div>'
+    + '<button class="icon-btn" data-act="copy" data-label="Model id copied" data-copy="'+esc(m.id)+'" title="Copy model id" aria-label="Copy model id '+esc(m.id)+'">'+icon('copy','sm')+'</button>'
+    + '</div>'
+    + '<p class="model-desc">'+esc(m.description || '')+'</p>'
+    + (locked ? '<div class="lock-panel">'+icon('lock','sm')+'<span>'+esc(m.lock_reason || ('Needs ' + (PLAN_NAMES[m.required_plan] || 'a higher Google AI plan') + ' — connect an account on that plan, or set a plan manually on the Accounts page if detection missed it.'))+'</span></div>' : '')
+    + (notes && !locked ? '<p class="cap-note">'+esc(notes)+'</p>' : '')
+    + yourPlanLine(m)
+    + '<div class="model-nums">'+modelNums(m)+'</div>'
+    + (hero ? '<div class="code-block example"><div class="code-bar"><span>PowerShell · POST /v1'+esc(KIND_META[kind].path)+'</span>'
+        + '<button class="copy-btn" data-act="copy-example" data-id="'+esc(m.id)+'">'+icon('copy','sm')+'Copy</button></div>'
+        + '<pre>'+esc(modelExample(m))+'</pre></div>' : '')
+    + '<div class="model-foot"><span class="pill-row">'+capPills(m)+'</span></div>'
+    + '<div class="model-foot" style="margin-top:11px">'
+    +   (locked
+          ? '<button class="btn ghost small" data-act="goto" data-id="accounts">'+icon('users','sm')+'Accounts &amp; plans</button>'
+          : '<a class="btn '+(hero?'':'ghost ')+'small" href="'+tryHref+'">'+icon(KIND_META[kind].ic,'sm')
+            + (kind==='image' ? 'Create image' : kind==='video' ? 'Create video' : 'Try in chat') + '</a>')
+    +   '<button class="btn ghost small" data-act="copy-example" data-id="'+esc(m.id)+'">'+icon('terminal','sm')+'Example</button>'
+    +   (unknownPlan ? '<span class="plan-hint">plan unknown — it will still be tried</span>' : '')
+    + '</div></article>';
+}
+function renderModels(){
+  const box = document.getElementById('modelRows');
+  const q = (document.getElementById('modelSearch').value || '').trim().toLowerCase();
+  const counts = {all:MODELS_LIST.length, chat:0, image:0, video:0};
+  MODELS_LIST.forEach(m=>counts[modelKind(m)]++);
+  [['tabCountAll','all'],['tabCountChat','chat'],['tabCountImage','image'],['tabCountVideo','video']].forEach(x=>{
+    const el = document.getElementById(x[0]); if(el) el.textContent = counts[x[1]] || '';
+  });
+  const match = m => !q || [m.id, m.display_name, m.description, modelKind(m),
+      m.capabilities && m.capabilities.notes, m.required_plan, m.lock_reason]
+      .join(' ').toLowerCase().indexOf(q) >= 0;
+  const weight = m => (isHeroModel(m) ? 0 : m.default_for ? 1 : /^gemini-4/i.test(m.id) ? 2 : 3);
+  const kinds = MODEL_KIND === 'all' ? ['chat','image','video'] : [MODEL_KIND];
+  let shown = 0, html = '';
+  kinds.forEach(kind=>{
+    const rows = MODELS_LIST.filter(m=>modelKind(m)===kind && match(m))
+      .map((m,i)=>[m,i]).sort((a,b)=>weight(a[0])-weight(b[0]) || a[1]-b[1]).map(x=>x[0]);
+    if(!rows.length) return;
+    shown += rows.length;
+    const meta = KIND_META[kind];
+    html += '<div class="kind-section"><div class="kind-head">'
+      + '<span class="tile-ic '+meta.tone+'" style="width:40px;height:40px;border-radius:13px">'+icon(meta.ic,'lg')+'</span>'
+      + '<div><h3>'+esc(meta.title)+' <span style="color:var(--faint);font-weight:600;font-size:13px">'+rows.length+'</span></h3>'
+      + '<p class="sub">'+esc(meta.sub)+'</p></div><span class="rule"></span></div>'
+      + '<div class="model-grid">' + rows.map(modelCard).join('') + '</div></div>';
+  });
+  const badgeEl = document.getElementById('modelCountBadge');
+  badgeEl.style.display = MODELS_LIST.length ? '' : 'none';
+  badgeEl.textContent = shown + ' of ' + MODELS_LIST.length + ' models';
+  const nav = document.getElementById('navModelCount');
+  nav.style.display = MODELS_LIST.length ? '' : 'none'; nav.textContent = MODELS_LIST.length;
+  box.innerHTML = html || ('<div class="card pad0" style="margin-bottom:16px">' + emptyState('search',
+    MODELS_LIST.length ? 'No models match' : 'Model list unavailable',
+    MODELS_LIST.length ? 'Nothing in chat, image or video matches that search. Try "nano", "omni", "flash" or clear the box.'
+                       : 'The server did not return /v1/models just now — refresh in a moment.',
+    MODELS_LIST.length ? '<button class="btn ghost" onclick="document.getElementById(\'modelSearch\').value=\'\';setModelKind(\'all\')">Clear search</button>' : '') + '</div>');
+}
+async function loadModels(){
+  const box = document.getElementById('modelRows');
+  if(!box.innerHTML) box.innerHTML = '<div class="model-grid">' + skeletons(6, 4) + '</div>';
+  try{
+    /* Authenticated, so the server can say what the connected plans unlock. */
+    const res = await fetch('/v1/models', {headers: {'Authorization':'Bearer '+ADMIN_KEY}}).then(r=>r.json());
+    MODELS_LIST = res.data || [];
+    if(!STATUS) await loadStatus();
+    renderModels();
+  }catch(e){ if(!MODELS_LIST.length) box.innerHTML=''; renderModels(); }
+}
+
+/* ---------- request log / audit ---------- */
+function statusPill(code){
+  const n = Number(code||0);
+  const tone = n >= 500 ? 'red' : n >= 400 ? 'amber' : n >= 300 ? 'blue' : n >= 200 ? 'green' : 'grey';
+  return '<span class="badge '+tone+'"><span class="dot"></span>'+esc(code)+'</span>';
+}
+function methodPill(method){
+  const tone = {GET:'blue', POST:'violet', PATCH:'amber', PUT:'amber', DELETE:'red'}[String(method||'').toUpperCase()] || 'grey';
+  return '<span class="badge method '+tone+'">'+esc(method)+'</span>';
 }
 async function loadLogs(){
   try{
@@ -5654,11 +9573,141 @@ async function loadLogs(){
     if(status) q.set('status', status);
     if(path) q.set('path', path);
     const rows = await api('/admin/requests?'+q.toString());
+    const labels = {};
+    ACCOUNTS.forEach(a=>{ labels[a.id] = a.label || a.id; });
+    document.getElementById('logCount').textContent = rows.length ? rows.length + ' request(s)' : '';
     document.getElementById('logRows').innerHTML = rows.map(r=>
-      '<tr><td>'+new Date(r.ts*1000).toLocaleTimeString()+'</td><td>'+r.method+'</td><td class="mono">'+esc(r.path)+'</td><td>'+esc(r.model||'—')+'</td><td>'+esc(r.account_id||'—')+'</td><td>'+r.status+'</td><td>'+Math.round(r.latency_ms)+' ms</td></tr>'
-    ).join('') || '<tr><td colspan="7">No requests logged yet</td></tr>';
+      '<tr><td class="time-cell" title="'+esc(fmtTime(r.ts))+'">'+esc(new Date(r.ts*1000).toLocaleTimeString())+'</td>'
+      + '<td>'+methodPill(r.method)+'</td>'
+      + '<td class="mono" style="color:var(--muted)">'+esc(r.path)+'</td>'
+      + '<td>'+(r.model ? '<span class="mono">'+esc(r.model)+'</span>' : '<span style="color:var(--faint)">—</span>')+'</td>'
+      + '<td style="color:var(--muted)">'+esc(labels[r.account_id] || r.account_id || '—')+'</td>'
+      + '<td>'+statusPill(r.status)+'</td>'
+      + '<td class="latency" style="text-align:right;color:'+(r.latency_ms > 30000 ? 'var(--amber)' : 'var(--muted)')+'">'
+      +   (r.latency_ms >= 10000 ? (r.latency_ms/1000).toFixed(1)+' s' : num(Math.round(r.latency_ms))+' ms') + '</td></tr>'
+    ).join('') || ('<tr><td colspan="7" style="padding:0">' + emptyState('activity',
+        (status||path) ? 'Nothing matches those filters' : 'No requests logged yet',
+        (status||path) ? 'Widen the status filter or clear the path box.'
+                       : 'Send one from the chat, PowerShell, or any OpenAI-compatible app and it will land here with its model, account and latency.',
+        (status||path) ? '' : '<a class="btn" href="/chat">'+icon('chat','sm')+'Open chat</a>') + '</td></tr>');
   }catch(e){}
 }
+async function loadAudit(){
+  try{
+    const rows = await api('/admin/audit?limit=100');
+    document.getElementById('auditRows').innerHTML = rows.map(r=>{
+      const detail = Object.assign({}, r); delete detail.ts; delete detail.event;
+      const ev = String(r.event || '');
+      const tone = /delete|revoke/i.test(ev) ? 'red' : /key|admin|plan/i.test(ev) ? 'amber'
+        : /account|capture|import/i.test(ev) ? 'blue' : /skill/i.test(ev) ? 'violet' : 'grey';
+      const bits = Object.keys(detail).map(k=>'<span style="color:var(--faint)">'+esc(k)+'</span> '
+        + esc(typeof detail[k] === 'object' ? JSON.stringify(detail[k]) : String(detail[k]))).join(' &nbsp;·&nbsp; ');
+      return '<tr><td class="time-cell" title="'+esc(fmtTime(r.ts))+'">'+esc(new Date(r.ts*1000).toLocaleString())+'</td>'
+        + '<td><span class="badge method '+tone+'">'+esc(ev)+'</span></td>'
+        + '<td class="mono" style="color:var(--muted)">'+(bits || '—')+'</td></tr>';
+    }).join('') || ('<tr><td colspan="3" style="padding:0">' + emptyState('shield', 'No admin changes recorded yet',
+        'Adding accounts, creating keys, changing config or plans — it all gets a line here, never with secret values.') + '</td></tr>');
+  }catch(e){}
+}
+
+/* ---------- diagnostics ---------- */
+function diagCheck(state, title, detail){
+  const ic = {pass:'check', warn:'alert', fail:'x', info:'info'}[state] || 'info';
+  return '<div class="check"><span class="check-ic '+state+'">'+icon(ic)+'</span>'
+    + '<div style="min-width:0"><div class="check-title">'+esc(title)+'</div>'
+    + '<div class="check-detail">'+detail+'</div></div></div>';
+}
+function renderDiagnostics(d){
+  const checks = [];
+  const c = d.config || {}, dd = d.data_dir || {}, port = d.port || {}, acc = d.accounts || {},
+        br = d.browsers || {}, g = d.gemini || {}, ext = d.extension || {}, sec = d.security || {},
+        sk = d.skills || {}, mo = d.models || {}, keys = d.api_keys || {}, py = d.python || {}, pl = d.platform || {};
+  checks.push(diagCheck(c.valid === false ? 'fail' : c.present ? 'pass' : 'info',
+    c.valid === false ? 'Config file is not valid JSON' : c.present ? 'Config loaded' : 'Running on defaults',
+    (c.path ? '<span class="mono">'+esc(c.path)+'</span><br>' : '')
+    + esc(c.valid === false ? (c.error || 'Defaults are in use until it parses again.')
+        : c.present ? ((c.keys_present||[]).length + ' setting(s) set'
+            + ((c.unknown_keys||[]).length ? ' · unknown keys: ' + c.unknown_keys.join(', ') : ''))
+        : 'No config file found — everything can still be set from this dashboard.')));
+  checks.push(diagCheck(dd.writable ? 'pass' : 'fail',
+    dd.writable ? 'Data directory writable' : 'Data directory is not writable',
+    '<span class="mono">'+esc(dd.path || '')+'</span>' + (dd.writable ? '<br>Accounts, keys, logs and video jobs live here.' : '<br>Nothing can be saved until this is fixed.')));
+  checks.push(diagCheck(port.status === 'occupied' ? 'fail' : port.status === 'current_server' ? 'pass' : 'info',
+    {current_server:'Port is this very server', occupied:'Configured port is taken by something else',
+     free:'Configured port is free', ephemeral:'Ephemeral port'}[port.status] || 'Port',
+    esc((port.host||'') + ':' + (port.configured_port||'—')
+      + (port.current_server_port && port.current_server_port !== port.configured_port ? ' · currently serving on ' + port.current_server_port : '')
+      + (port.detail ? ' · ' + port.detail : ''))));
+  checks.push(g.checked === false
+    ? diagCheck('info', 'Gemini not probed', 'You switched the network probe off for this run.')
+    : diagCheck(g.reachable ? 'pass' : 'fail',
+        g.reachable ? 'gemini.google.com reachable' : 'gemini.google.com unreachable',
+        esc(g.reachable ? 'HTTP ' + g.http_status + ' in ' + g.latency_ms + ' ms, no cookies sent.'
+                        : ((g.error||'Network error') + (g.detail ? ' — ' + g.detail : '') + ' Offline, proxy or firewall?'))));
+  checks.push(diagCheck(acc.total ? (acc.healthy ? 'pass' : 'warn') : 'warn',
+    acc.total ? acc.healthy + ' of ' + acc.total + ' account(s) healthy' : 'No Gemini account yet',
+    esc(acc.total ? (acc.strategy||'round_robin') + ' routing · max ' + (acc.max_concurrency || '∞') + ' concurrent per account · '
+                      + (acc.active_requests||0) + ' in flight now'
+                      + (planSummaryText(acc.plans || (STATUS && STATUS.plans)) ? ' · plans: ' + planSummaryText(acc.plans || STATUS.plans) : '')
+                  : 'Capture cookies on the Accounts page before chatting, generating images or video.')));
+  const profiles = br.profiles || [];
+  checks.push(diagCheck(!br.available ? 'warn' : profiles.length ? 'pass' : 'info',
+    !br.available ? 'Browser capture unavailable' : profiles.length ? profiles.length + ' browser profile(s) found' : 'No browser profiles found',
+    esc(!br.available ? 'The capture helper is missing — use the extension or paste cookies instead.'
+        : profiles.length ? profiles.map(p=>(p.browser||'?') + (p.profile ? ' · ' + p.profile : '')).join('  |  ')
+                          : 'Chrome, Edge or Brave on this machine would show up here. Cookie databases are never opened by diagnostics.')));
+  checks.push(diagCheck(ext.present ? 'pass' : 'warn',
+    ext.present ? 'Browser extension bundled' : 'Extension folder missing',
+    esc(ext.present ? 'Downloadable from the Accounts page' + ((ext.icons_on_disk||[]).length ? ' · ' + ext.icons_on_disk.length + ' icon(s) on disk' : ' · icons generated on download')
+                    : 'Cookie capture and manual paste still work.')));
+  checks.push(diagCheck('info', (mo.total||0) + ' models · ' + (sk.enabled||0) + ' of ' + (sk.total||0) + ' skills on',
+    'Default <span class="mono">'+esc(mo.default || '—')+'</span>'
+    + ((sk.names||[]).length ? '<br>Skills: ' + esc(sk.names.join(', ')) : '')));
+  checks.push(diagCheck(c.admin_key_configured || keys.stored || keys.config ? 'pass' : 'info',
+    'Keys and access',
+    esc((keys.stored||0) + ' dashboard key(s) · ' + (keys.config||0) + ' config key(s) · admin key '
+      + (c.admin_key_configured ? 'set in config' : 'generated or from config keys')
+      + ' · IP allowlist ' + (sec.ip_allowlist_entries ? sec.ip_allowlist_entries + ' entr(ies)' : 'off')
+      + ' · CORS ' + (sec.cors_origins_configured ? sec.cors_origins_configured + ' origin(s)' : 'default')
+      + ' · update check ' + (sec.update_check_enabled ? 'on (notify only)' : 'off')
+      + (c.proxy_configured ? ' · proxy configured' : ''))));
+  checks.push(diagCheck('info', 'Gemweb2api v' + (d.version || '?'),
+    esc('Python ' + (py.version||'?') + ' (' + (py.implementation||'') + (py.executable ? ', ' + py.executable : '') + ') · '
+      + [pl.system, pl.release, pl.machine].filter(Boolean).join(' ') + ' · up ' + fmtUptime(d.uptime_sec))));
+  const warnings = d.warnings || [];
+  document.getElementById('diagSummary').innerHTML =
+    '<span class="tile-ic '+(d.ok && !warnings.length ? 'green' : 'amber')+'" style="width:42px;height:42px;border-radius:13px">'
+    + icon(d.ok && !warnings.length ? 'check' : 'alert', 'lg') + '</span>'
+    + '<div style="flex:1;min-width:200px"><h3>' + (d.ok && !warnings.length ? 'Everything looks healthy'
+        : d.ok ? 'Running, with ' + warnings.length + ' thing(s) to look at' : 'Something needs fixing') + '</h3>'
+    + '<p class="sub" style="font-size:12.5px">Config, storage, port, accounts, plans, browsers and reachability — redacted, counts and booleans only.</p></div>'
+    + (d.ok ? '<span class="badge green"><span class="dot"></span>ok</span>' : '<span class="badge red"><span class="dot"></span>not ok</span>');
+  document.getElementById('diagChecks').innerHTML = '<div class="check-list">' + checks.join('') + '</div>';
+}
+async function loadDiagnostics(){
+  const network = document.getElementById('diagNetwork').checked;
+  const btn = document.getElementById('diagRunBtn');
+  document.getElementById('diagView').textContent = 'Running…';
+  document.getElementById('diagChecks').innerHTML =
+    '<div style="padding:8px 20px 18px"><div class="check-list" style="padding:0">' + skeletons(4, 2) + '</div></div>';
+  if(btn){ btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>Running…'; }
+  try{
+    const d = await api('/admin/diagnostics' + (network ? '' : '?network=false'));
+    document.getElementById('diagView').textContent = JSON.stringify(d, null, 2);
+    const w = document.getElementById('diagWarnings');
+    w.style.display = (d.warnings||[]).length ? 'block' : 'none';
+    w.innerHTML = (d.warnings||[]).map(x=>'<div style="display:flex;gap:9px;align-items:flex-start;padding:2px 0">'
+      + icon('alert','sm') + '<span>'+esc(x)+'</span></div>').join('');
+    renderDiagnostics(d);
+  }catch(e){
+    document.getElementById('diagView').textContent = 'Diagnostics failed.';
+    document.getElementById('diagChecks').innerHTML = emptyState('alert', 'Diagnostics failed',
+      'The server did not answer the report request. Check the terminal it is running in, then try again.');
+  }
+  if(btn){ btn.disabled = false; btn.innerHTML = icon('pulse','sm') + 'Run diagnostics'; }
+}
+
+/* ---------- config / settings ---------- */
 async function loadConfig(){
   try{
     const c = await api('/admin/config');
@@ -5678,78 +9727,22 @@ async function saveConfig(){
     account_max_concurrency: Number(document.getElementById('cfgConcurrency').value),
     account_queue_timeout_sec: Number(document.getElementById('cfgQueueTimeout').value),
     update_check_enabled: document.getElementById('cfgUpdateCheck').value === 'true'};
-  await api('/admin/config', {method:'PATCH', body: JSON.stringify(body)});
-  loadConfig();
-}
-async function loadDiagnostics(){
-  const network = document.getElementById('diagNetwork').checked;
-  document.getElementById('diagView').textContent = 'Running…';
   try{
-    const d = await api('/admin/diagnostics' + (network ? '' : '?network=false'));
-    document.getElementById('diagView').textContent = JSON.stringify(d, null, 2);
-    const w = document.getElementById('diagWarnings');
-    w.style.display = (d.warnings||[]).length ? 'block' : 'none';
-    w.textContent = (d.warnings||[]).join(' ');
-  }catch(e){ document.getElementById('diagView').textContent = 'Diagnostics failed.'; }
-}
-async function loadAudit(){
-  try{
-    const rows = await api('/admin/audit?limit=100');
-    document.getElementById('auditRows').innerHTML = rows.map(r=>{
-      const detail = Object.assign({}, r); delete detail.ts; delete detail.event;
-      return '<tr><td>'+new Date(r.ts*1000).toLocaleString()+'</td><td class="mono">'+esc(r.event)+'</td><td class="mono">'+esc(JSON.stringify(detail))+'</td></tr>';
-    }).join('') || '<tr><td colspan="3">No admin changes recorded yet.</td></tr>';
-  }catch(e){}
-}
-async function loadUpdateAndRouting(){
-  try{
-    const s = await api('/admin/status');
-    const r = document.getElementById('routingNotice');
-    r.style.display='block';
-    r.textContent = 'Routing: ' + s.strategy + ' · ' + (s.active_requests||0) + ' request(s) in flight · max '
-      + (s.max_concurrency || '∞') + ' per account · ' + s.healthy_accounts + '/' + s.accounts + ' accounts healthy';
-  }catch(e){}
-  try{
-    const u = await api('/admin/update-check');
-    if(u.enabled && u.update_available){
-      const n = document.getElementById('updateNotice');
-      n.style.display='block';
-      n.textContent = 'A newer release (' + u.latest_version + ') is available for ' + u.repo
-        + '. Nothing was downloaded — update manually when you are ready.';
-    }
-  }catch(e){}
-}
-async function viewSkill(name){
-  try{
-    const s = await api('/admin/skills/'+encodeURIComponent(name));
-    document.getElementById('skillEditorName').value = s.name;
-    document.getElementById('skillEditorContent').value = s.content || '';
-    document.getElementById('skillNotice').textContent = s.builtin ? 'Built-in skill — instructions can be edited, execution stays in the server.' : '';
-  }catch(e){}
-}
-function newSkill(){
-  const name = document.getElementById('skillEditorName').value.trim() || 'my-skill';
-  document.getElementById('skillEditorName').value = name;
-  document.getElementById('skillEditorContent').value =
-    '---\nname: ' + name + '\ndescription: What this skill does, in one line.\n---\n\n'
-    + 'You are a focused helper. Do exactly what the input asks and return only the result.\n';
-}
-async function saveSkill(){
-  const name = document.getElementById('skillEditorName').value.trim();
-  const content = document.getElementById('skillEditorContent').value;
-  const n = document.getElementById('skillNotice');
-  if(!name || !content.trim()){ n.textContent = 'Name and SKILL.md content are both needed.'; return; }
-  const res = await fetch('/admin/skills/'+encodeURIComponent(name),
-    {method:'PUT', headers: headers(), body: JSON.stringify({content: content})}).then(r=>r.json()).catch(()=>({}));
-  n.textContent = res.error ? ('Could not save: ' + res.error.message) : ('Saved skill ' + name + '.');
-  loadSkills();
+    const res = await api('/admin/config', {method:'PATCH', body: JSON.stringify(body)});
+    if(res && res.error) toast('Config not saved', res.error.message, 'err');
+    else toast('Config saved', 'New requests use it straight away.');
+  }catch(e){ toast('Config not saved', 'See the server log.', 'err'); }
+  loadConfig(); loadStatus();
 }
 async function exportSettings(){
-  const res = await fetch('/admin/settings/export', {headers: {'Authorization':'Bearer '+ADMIN_KEY}});
-  if(!res.ok){ alert('Export failed (HTTP '+res.status+').'); return; }
-  const blob = await res.blob(); const url = URL.createObjectURL(blob);
-  const a = document.createElement('a'); a.href = url;
-  a.download = 'gemini-web2api-settings.json'; a.click(); URL.revokeObjectURL(url);
+  try{
+    const res = await fetch('/admin/settings/export', {headers: {'Authorization':'Bearer '+ADMIN_KEY}});
+    if(!res.ok){ toast('Export failed', 'HTTP '+res.status, 'err'); return; }
+    const blob = await res.blob(); const url = URL.createObjectURL(blob);
+    const a = document.createElement('a'); a.href = url;
+    a.download = 'gemini-web2api-settings.json'; a.click(); URL.revokeObjectURL(url);
+    toast('Settings exported', 'Config, skills and presets only — no cookies, no keys.');
+  }catch(e){ toast('Export failed', 'The server did not answer.', 'err'); }
 }
 async function importSettings(){
   const f = document.getElementById('settingsFile').files[0];
@@ -5757,12 +9750,18 @@ async function importSettings(){
   if(!f){ n.textContent = 'Choose a settings JSON file first.'; return; }
   let bundle;
   try{ bundle = JSON.parse(await f.text()); }catch(e){ n.textContent = 'That file is not valid JSON.'; return; }
+  const ok = await confirmAction('Import these settings?',
+    'Safe config, skills and presets from "' + f.name + '" will replace the matching settings here. Accounts, cookies and keys are never part of a bundle — but check the IP allowlist and CORS origins if this came from someone else.', 'Import settings');
+  if(!ok) return;
   const res = await fetch('/admin/settings/import',
     {method:'POST', headers: headers(), body: JSON.stringify(bundle)}).then(r=>r.json()).catch(()=>({}));
   n.textContent = res.error ? ('Import failed: ' + res.error.message)
     : ('Imported config fields: ' + (res.config_fields||[]).length + ', skills: ' + (res.skills||[]).join(', ') + ', presets: ' + res.presets + '.');
+  if(res.error) toast('Import failed', res.error.message, 'err'); else toast('Settings imported', 'Config, skills and presets are in.');
   loadConfig(); loadSkills();
 }
+
+applyThemeIcons();
 if(ADMIN_KEY){ showApp(); } else { showLogin(); }
 </script>
 </body>
@@ -5771,100 +9770,877 @@ if(ADMIN_KEY){ showApp(); } else { showLogin(); }
 
 
 DOCS_HTML = r"""<!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>gemini-web2api — API docs &amp; playground</title>
+<title>Gemweb2api — API docs &amp; playground</title>
+<script>(function(){try{var t=localStorage.getItem('gw2a_theme');if(t!=='light'&&t!=='dark'){t=(window.matchMedia&&window.matchMedia('(prefers-color-scheme: light)').matches)?'light':'dark';}document.documentElement.dataset.theme=t;}catch(e){document.documentElement.dataset.theme='dark';}})();</script>
 <style>
-:root{--bg:#0f1115;--panel:#171a21;--panel2:#1e222c;--border:#2a2f3a;--text:#e6e9ef;--muted:#9aa3b2;--accent:#4f8cff;--green:#3fb68b;--red:#e5534b}
+:root{
+  --bg:#07090f;--bg2:#0b0e17;--panel:rgba(255,255,255,.035);--panel-solid:#10141f;
+  --panel2:rgba(255,255,255,.06);--border:rgba(255,255,255,.09);--border-strong:rgba(255,255,255,.16);
+  --text:#eef1f8;--muted:#9aa5bb;--faint:#68738c;--accent:#5b8cff;--violet:#9b72f2;
+  --teal:#2dd4bf;--green:#34d399;--red:#fb7185;--amber:#fbbf24;
+  --grad:linear-gradient(135deg,#4f8cff,#9b72f2 55%,#2dd4bf);
+  --shadow:0 18px 50px rgba(0,0,0,.45);--shadow-sm:0 6px 24px rgba(0,0,0,.30);
+  --r:16px;--r-sm:11px;--code-bg:#0a0d16;
+  --glow-a:rgba(79,140,255,.14);--glow-b:rgba(155,114,242,.11);--glow-c:rgba(45,212,191,.07);
+  --ease:cubic-bezier(.2,.7,.3,1);
+}
+[data-theme="light"]{
+  --bg:#f4f6fb;--bg2:#eef1f8;--panel:rgba(255,255,255,.75);--panel-solid:#ffffff;
+  --panel2:rgba(15,23,42,.05);--border:rgba(15,23,42,.10);--border-strong:rgba(15,23,42,.18);
+  --text:#101627;--muted:#55617a;--faint:#8590a8;--accent:#3b6fe0;--violet:#7c4dff;
+  --teal:#0d9488;--green:#059669;--red:#e11d48;--amber:#b45309;
+  --shadow:0 18px 50px rgba(30,41,82,.13);--shadow-sm:0 6px 24px rgba(30,41,82,.09);--code-bg:#0d1220;
+  --glow-a:rgba(79,140,255,.10);--glow-b:rgba(155,114,242,.08);--glow-c:rgba(45,212,191,.05);
+}
 *{box-sizing:border-box;margin:0;padding:0}
-body{background:var(--bg);color:var(--text);font:14px/1.5 -apple-system,"Segoe UI",Roboto,sans-serif;padding:24px;max-width:1000px;margin:0 auto}
+html{scroll-behavior:smooth;scroll-padding-top:28px}
+body{
+  background:var(--bg);color:var(--text);min-height:100vh;
+  font:400 14px/1.55 "Segoe UI Variable Text","Segoe UI",-apple-system,BlinkMacSystemFont,Roboto,"Helvetica Neue",Arial,sans-serif;
+  -webkit-font-smoothing:antialiased;overflow-x:hidden;
+}
+body::before{
+  content:"";position:fixed;inset:0;z-index:0;pointer-events:none;
+  background:
+    radial-gradient(720px 460px at 8% -8%,var(--glow-a),transparent 65%),
+    radial-gradient(680px 440px at 96% -4%,var(--glow-b),transparent 65%),
+    radial-gradient(760px 520px at 55% 112%,var(--glow-c),transparent 65%);
+}
+::selection{background:rgba(155,114,242,.35)}
 a{color:var(--accent);text-decoration:none}
-h1{font-size:20px} h1 span{color:var(--accent)} h2{font-size:16px;margin:24px 0 8px}
-.sub{color:var(--muted);margin:4px 0 16px}
-.card{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:16px;margin-bottom:16px}
-label{display:block;color:var(--muted);font-size:12px;margin:12px 0 4px}
-input,select,textarea{width:100%;background:var(--panel2);border:1px solid var(--border);color:var(--text);border-radius:8px;padding:8px 10px;font-size:13px}
-.row{display:grid;grid-template-columns:1fr 1fr;gap:12px}
-@media(max-width:640px){.row{grid-template-columns:1fr}}
-button{background:var(--accent);color:#fff;border:none;border-radius:8px;padding:8px 14px;cursor:pointer;font-size:13px}
-button.ghost{background:var(--panel2);color:var(--text);border:1px solid var(--border)}
-button:disabled{opacity:.5}
-pre{background:var(--panel2);border:1px solid var(--border);border-radius:8px;padding:12px;overflow:auto;font-size:12px;white-space:pre-wrap;word-break:break-word;max-height:420px}
-.mono{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px}
-.toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:12px 0}
-.toolbar label{margin:0}
-table{width:100%;border-collapse:collapse} th,td{padding:7px 10px;border-bottom:1px solid var(--border);text-align:left;font-size:13px}
-th{color:var(--muted)} .err{color:var(--red)} .ok{color:var(--green)}
+a:hover{text-decoration:underline;text-underline-offset:3px}
+button{font:inherit;cursor:pointer}
+:focus-visible{outline:none;box-shadow:0 0 0 3px rgba(91,140,255,.35)}
+.mono,code,pre{font-family:"Cascadia Code","Cascadia Mono",ui-monospace,Consolas,"SF Mono",Menlo,monospace}
+::-webkit-scrollbar{width:9px;height:9px}
+::-webkit-scrollbar-thumb{background:var(--border-strong);border-radius:99px;border:2px solid transparent;background-clip:padding-box}
+::-webkit-scrollbar-track{background:transparent}
+
+/* ---------- shell ---------- */
+.shell{position:relative;z-index:1;display:grid;grid-template-columns:248px minmax(0,1fr);min-height:100vh}
+.sidebar{
+  position:sticky;top:0;height:100vh;display:flex;flex-direction:column;gap:6px;
+  padding:22px 16px 16px;border-right:1px solid var(--border);
+  background:var(--panel);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);
+}
+.brand{display:flex;align-items:center;gap:11px;padding:2px 8px 18px;color:var(--text)}
+.brand:hover{text-decoration:none}
+.logo-tile{
+  width:38px;height:38px;flex:0 0 38px;display:grid;place-items:center;border-radius:12px;
+  background:var(--panel2);border:1px solid var(--border-strong);box-shadow:var(--shadow-sm);
+}
+.logo-tile svg{width:21px;height:21px;display:block}
+.wordmark{font-size:16.5px;font-weight:720;letter-spacing:-.02em;line-height:1.1}
+.wordmark .g{background:var(--grad);-webkit-background-clip:text;background-clip:text;color:transparent}
+.tagline{display:block;font-size:11px;font-weight:500;color:var(--faint);letter-spacing:.01em;margin-top:2px}
+.nav-label{font-size:11px;letter-spacing:.09em;text-transform:uppercase;color:var(--faint);font-weight:650;padding:14px 10px 6px}
+.nav{display:flex;flex-direction:column;gap:2px}
+.nav a{
+  position:relative;display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:10px;
+  font-size:13.5px;font-weight:550;color:var(--muted);transition:background 180ms var(--ease),color 180ms var(--ease);
+}
+.nav a:hover{background:var(--panel2);color:var(--text);text-decoration:none}
+.nav a svg{width:17px;height:17px;flex:0 0 17px}
+.nav a.active{background:linear-gradient(90deg,rgba(79,140,255,.16),rgba(155,114,242,.10));color:var(--text)}
+.nav a.active::before{content:"";position:absolute;left:-16px;top:22%;height:56%;width:3px;border-radius:99px;background:var(--grad)}
+.nav a .ext{margin-left:auto;width:13px;height:13px;color:var(--faint)}
+.side-foot{margin-top:auto;display:flex;flex-direction:column;gap:10px;padding-top:16px}
+.side-note{font-size:11.5px;line-height:1.5;color:var(--faint);padding:0 10px}
+.theme-btn{
+  display:flex;align-items:center;gap:9px;width:100%;padding:9px 11px;border-radius:var(--r-sm);
+  background:var(--panel2);border:1px solid var(--border);color:var(--text);font-size:13px;font-weight:550;
+  transition:border-color 180ms var(--ease),background 180ms var(--ease);
+}
+.theme-btn:hover{border-color:var(--border-strong)}
+.theme-btn svg{width:16px;height:16px}
+.theme-btn .sun{display:none}
+[data-theme="dark"] .theme-btn .sun{display:block}
+[data-theme="dark"] .theme-btn .moon{display:none}
+
+main{min-width:0;padding:44px 40px 72px}
+.wrap{max-width:980px;margin:0 auto;animation:rise 220ms var(--ease)}
+@keyframes rise{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+
+/* ---------- hero ---------- */
+.eyebrow{display:inline-flex;align-items:center;gap:7px;font-size:11px;letter-spacing:.09em;text-transform:uppercase;font-weight:650;color:var(--faint)}
+.eyebrow .dot{width:7px;height:7px;border-radius:99px;background:var(--green);box-shadow:0 0 0 3px rgba(52,211,153,.18)}
+h1{font-size:clamp(30px,4.4vw,42px);line-height:1.08;font-weight:740;letter-spacing:-.03em;margin:12px 0 12px}
+h1 .g{background:var(--grad);-webkit-background-clip:text;background-clip:text;color:transparent}
+.lede{color:var(--muted);font-size:15px;line-height:1.65;max-width:700px}
+.lede code{font-size:13px;color:var(--text);background:var(--panel2);border:1px solid var(--border);border-radius:6px;padding:1px 6px}
+.hero-meta{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:20px 0 30px}
+.url-chip{
+  display:inline-flex;align-items:center;gap:10px;max-width:100%;
+  background:var(--panel);border:1px solid var(--border);border-radius:999px;
+  padding:6px 6px 6px 15px;backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);
+}
+.url-chip .k{font-size:10.5px;letter-spacing:.09em;text-transform:uppercase;font-weight:650;color:var(--faint);flex:0 0 auto}
+.url-chip .v{min-width:0;font-family:"Cascadia Code","Cascadia Mono",ui-monospace,Consolas,monospace;font-size:13px;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pill{
+  display:inline-flex;align-items:center;gap:6px;border-radius:999px;padding:4px 11px;
+  font-size:11.5px;font-weight:600;border:1px solid var(--border);background:var(--panel2);color:var(--muted);
+}
+.pill.teal{color:var(--teal);background:rgba(45,212,191,.12);border-color:rgba(45,212,191,.28)}
+.pill.violet{color:var(--violet);background:rgba(155,114,242,.13);border-color:rgba(155,114,242,.30)}
+
+/* ---------- cards & forms ---------- */
+section{scroll-margin-top:28px;margin-bottom:34px}
+.sec-head{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin-bottom:6px}
+h2{font-size:19px;font-weight:700;letter-spacing:-.02em}
+.sec-head .n{font-family:"Cascadia Code",ui-monospace,Consolas,monospace;font-size:12px;color:var(--faint)}
+.sub{color:var(--muted);font-size:13.5px;line-height:1.6}
+.sec-sub{color:var(--muted);font-size:13.5px;line-height:1.6;margin:2px 0 14px;max-width:760px}
+.card{
+  background:var(--panel);border:1px solid var(--border);border-radius:var(--r);
+  padding:22px;box-shadow:var(--shadow-sm);
+  backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+}
+label{display:block;font-size:11px;letter-spacing:.09em;text-transform:uppercase;font-weight:650;color:var(--faint);margin:0 0 7px}
+.field{margin-bottom:16px;min-width:0}
+.field:last-child{margin-bottom:0}
+.hint{font-size:12px;color:var(--faint);line-height:1.55;margin-top:7px}
+input,select,textarea{
+  width:100%;background:var(--bg2);border:1px solid var(--border);color:var(--text);
+  border-radius:var(--r-sm);padding:10px 12px;font-size:13.5px;font-family:inherit;
+  transition:border-color 170ms var(--ease),box-shadow 170ms var(--ease);
+}
+input.mono,textarea.mono{font-size:13px}
+input::placeholder,textarea::placeholder{color:var(--faint)}
+input:focus,select:focus,textarea:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px rgba(91,140,255,.22)}
+select{
+  appearance:none;-webkit-appearance:none;padding-right:36px;cursor:pointer;
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%239aa5bb' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat:no-repeat;background-position:right 12px center;
+}
+select option{background:var(--panel-solid);color:var(--text)}
+textarea{resize:vertical;line-height:1.6;min-height:78px}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.input-wrap{display:flex;gap:8px}
+.input-wrap input{flex:1;min-width:0}
+
+.btn{
+  display:inline-flex;align-items:center;justify-content:center;gap:8px;
+  background:var(--grad);color:#fff;border:none;border-radius:var(--r-sm);
+  padding:9px 16px;font-size:13.5px;font-weight:600;box-shadow:0 8px 20px rgba(91,108,255,.28);
+  transition:filter 170ms var(--ease),transform 170ms var(--ease),opacity 170ms var(--ease);
+}
+.btn:hover:not(:disabled){filter:brightness(1.08)}
+.btn:active:not(:disabled){transform:scale(.98)}
+.btn svg{width:15px;height:15px}
+.btn.ghost{background:var(--panel2);color:var(--text);border:1px solid var(--border);box-shadow:none}
+.btn.ghost:hover:not(:disabled){border-color:var(--border-strong);filter:none}
+.btn.small{padding:7px 11px;font-size:12.5px;border-radius:9px}
+.btn:disabled{opacity:.5;cursor:default}
+.icon-btn{
+  display:inline-flex;align-items:center;gap:6px;flex:0 0 auto;
+  background:var(--panel2);border:1px solid var(--border);color:var(--muted);
+  border-radius:9px;padding:6px 10px;font-size:12px;font-weight:600;
+  transition:color 160ms var(--ease),border-color 160ms var(--ease);
+}
+.icon-btn:hover{color:var(--text);border-color:var(--border-strong)}
+.icon-btn svg{width:13.5px;height:13.5px}
+.toolbar{display:flex;gap:9px;flex-wrap:wrap;align-items:center;margin:18px 0 18px}
+
+/* auth card */
+.auth-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.auth-note{
+  display:flex;gap:11px;margin-top:18px;padding:13px 15px;border-radius:var(--r-sm);
+  background:rgba(79,140,255,.08);border:1px solid rgba(79,140,255,.20);
+  color:var(--muted);font-size:12.5px;line-height:1.6;
+}
+.auth-note svg{width:16px;height:16px;flex:0 0 16px;color:var(--accent);margin-top:1px}
+.auth-note code{font-size:12px;color:var(--text)}
+
+/* ---------- code blocks (dark in both themes) ---------- */
+.code{border:1px solid var(--border);border-radius:13px;overflow:hidden;background:var(--code-bg);box-shadow:var(--shadow-sm)}
+.code-head{
+  display:flex;align-items:center;gap:10px;padding:8px 10px 8px 14px;
+  background:rgba(255,255,255,.04);border-bottom:1px solid rgba(255,255,255,.08);
+}
+.dots{display:flex;gap:6px;flex:0 0 auto}
+.dots i{width:9px;height:9px;border-radius:99px;display:block}
+.dots i:nth-child(1){background:rgba(251,113,133,.75)}
+.dots i:nth-child(2){background:rgba(251,191,36,.75)}
+.dots i:nth-child(3){background:rgba(52,211,153,.75)}
+.code-title{min-width:0;font-family:"Cascadia Code",ui-monospace,Consolas,monospace;font-size:12px;color:#8b96b0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.code-head .spacer{flex:1}
+.code-head .icon-btn{background:rgba(255,255,255,.06);border-color:rgba(255,255,255,.12);color:#aab5cc}
+.code-head .icon-btn:hover{color:#fff;border-color:rgba(255,255,255,.25)}
+pre{
+  padding:16px 18px;overflow:auto;font-size:12.8px;line-height:1.7;color:#d7def2;
+  white-space:pre;max-height:440px;tab-size:2;
+}
+pre.wrap-text{white-space:pre-wrap;word-break:break-word}
+.tok-str{color:#7ee8c7}
+.tok-kw{color:#b79cff;font-weight:600}
+.tok-com{color:#5d6a88;font-style:italic}
+.tok-num{color:#ffc46b}
+.tok-var{color:#7db4ff}
+.tok-flag{color:#8fd8ff}
+.err{color:#fb8fa3}
+.ok{color:var(--green)}
+.spinner{
+  width:14px;height:14px;flex:0 0 14px;border-radius:99px;display:none;
+  border:2px solid rgba(255,255,255,.18);border-top-color:#9b72f2;animation:spin .7s linear infinite;
+}
+.code.running .spinner{display:block}
+.code.running{border-color:rgba(155,114,242,.45)}
+@keyframes spin{to{transform:rotate(360deg)}}
+
+#status{
+  display:none;align-items:center;gap:7px;border-radius:999px;padding:5px 12px;
+  font-family:"Cascadia Code",ui-monospace,Consolas,monospace;font-size:12px;font-weight:600;
+  background:var(--panel2);border:1px solid var(--border);color:var(--muted);
+  font-variant-numeric:tabular-nums;max-width:100%;overflow-wrap:anywhere;
+}
+#status:not(:empty){display:inline-flex}
+#status::before{content:"";width:7px;height:7px;flex:0 0 7px;border-radius:99px;background:var(--faint)}
+#status.running{color:var(--violet);background:rgba(155,114,242,.12);border-color:rgba(155,114,242,.30)}
+#status.running::before{background:var(--violet);animation:pulse 1s ease-in-out infinite}
+#status.done{color:var(--green);background:rgba(52,211,153,.11);border-color:rgba(52,211,153,.28)}
+#status.done::before{background:var(--green)}
+#status.failed{color:var(--red);background:rgba(251,113,133,.11);border-color:rgba(251,113,133,.30)}
+#status.failed::before{background:var(--red)}
+@keyframes pulse{50%{opacity:.3}}
+
+/* tabs */
+.tabs{
+  display:inline-flex;flex-wrap:wrap;gap:3px;padding:4px;border-radius:13px;
+  background:var(--panel2);border:1px solid var(--border);
+}
+.tabs button{
+  border:1px solid transparent;background:transparent;color:var(--muted);
+  border-radius:9px;padding:7px 14px;font-size:13px;font-weight:600;
+  transition:color 160ms var(--ease),background 160ms var(--ease);
+}
+.tabs button:hover{color:var(--text)}
+.tabs button[aria-selected="true"]{
+  color:var(--text);background:var(--panel-solid);border-color:var(--border);box-shadow:var(--shadow-sm);
+}
+#copied{font-size:12.5px;color:var(--green);font-weight:600}
+
+/* ---------- endpoints ---------- */
+.ep-group{margin-bottom:22px}
+.ep-group:last-child{margin-bottom:2px}
+.ep-group h3{
+  font-size:11px;letter-spacing:.09em;text-transform:uppercase;font-weight:650;color:var(--faint);
+  display:flex;align-items:center;gap:9px;margin-bottom:10px;
+}
+.ep-group h3::after{content:"";flex:1;height:1px;background:var(--border)}
+.ep{
+  display:grid;grid-template-columns:82px minmax(180px,1.05fr) minmax(0,1.4fr) auto;
+  gap:14px;align-items:center;padding:12px 14px;border:1px solid var(--border);
+  border-radius:12px;background:var(--panel);margin-bottom:7px;
+  transition:border-color 170ms var(--ease),transform 170ms var(--ease),background 170ms var(--ease);
+}
+.ep:hover{border-color:var(--border-strong);transform:translateY(-1px);background:var(--panel2)}
+.ep .path{font-family:"Cascadia Code",ui-monospace,Consolas,monospace;font-size:13px;color:var(--text);overflow-wrap:anywhere}
+.ep .what{color:var(--muted);font-size:13px;line-height:1.5}
+.ep .icon-btn{opacity:0}
+.ep:hover .icon-btn,.ep:focus-within .icon-btn{opacity:1}
+.method{
+  justify-self:start;font-family:"Cascadia Code",ui-monospace,Consolas,monospace;
+  font-size:11px;font-weight:700;letter-spacing:.05em;border-radius:999px;padding:4px 10px;border:1px solid;
+}
+.m-get{color:var(--teal);background:rgba(45,212,191,.12);border-color:rgba(45,212,191,.32)}
+.m-post{color:var(--violet);background:rgba(155,114,242,.14);border-color:rgba(155,114,242,.34)}
+.m-put,.m-patch{color:var(--amber);background:rgba(251,191,36,.12);border-color:rgba(251,191,36,.32)}
+.m-delete{color:var(--red);background:rgba(251,113,133,.12);border-color:rgba(251,113,133,.32)}
+.m-other{color:var(--muted);background:var(--panel2);border-color:var(--border)}
+.skeleton{color:var(--faint);font-size:13px;padding:18px 2px}
+
+/* ---------- skills / guides ---------- */
+.grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.tile{
+  background:var(--panel);border:1px solid var(--border);border-radius:var(--r);padding:19px;
+  display:flex;flex-direction:column;gap:9px;box-shadow:var(--shadow-sm);
+  transition:border-color 180ms var(--ease),transform 180ms var(--ease);
+}
+.tile:hover{border-color:var(--border-strong);transform:translateY(-1px)}
+.tile .ic{
+  width:36px;height:36px;display:grid;place-items:center;border-radius:11px;
+  background:linear-gradient(135deg,rgba(79,140,255,.18),rgba(155,114,242,.14) 55%,rgba(45,212,191,.14));
+  border:1px solid var(--border);color:var(--text);
+}
+.tile .ic svg{width:18px;height:18px}
+.tile h3{font-size:14.5px;font-weight:680;letter-spacing:-.01em}
+.tile p{color:var(--muted);font-size:13px;line-height:1.62;flex:1}
+.tile code,.guide code{
+  font-size:12px;color:var(--text);background:var(--panel2);border:1px solid var(--border);
+  border-radius:6px;padding:1px 6px;overflow-wrap:anywhere;
+}
+.tile .route{font-family:"Cascadia Code",ui-monospace,Consolas,monospace;font-size:12px;color:var(--faint);overflow-wrap:anywhere}
+.tile .btn{align-self:flex-start;margin-top:4px}
+.guide h3{font-size:15px;font-weight:680;letter-spacing:-.01em;margin-bottom:8px}
+.guide p{color:var(--muted);font-size:13.5px;line-height:1.68}
+footer{
+  display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;
+  border-top:1px solid var(--border);padding-top:20px;color:var(--faint);font-size:12.5px;
+}
+
+
+/* ---------- images, video & plans ---------- */
+.subhead{font-size:15.5px;font-weight:700;letter-spacing:-.01em;margin:26px 0 6px}
+.media-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-bottom:14px}
+.media-hero{position:relative;overflow:hidden}
+.media-hero::before{
+  content:"";position:absolute;inset:0 0 auto 0;height:3px;background:var(--grad);opacity:.9;
+}
+.media-hero .model-id{
+  font-family:"Cascadia Code",ui-monospace,Consolas,monospace;font-size:12.5px;color:var(--accent);
+  overflow-wrap:anywhere;
+}
+.media-hero h3{font-size:17px}
+.pills{display:flex;flex-wrap:wrap;gap:6px}
+.pill.accent{color:var(--accent);background:rgba(79,140,255,.12);border-color:rgba(79,140,255,.30)}
+.pill.amber{color:var(--amber);background:rgba(251,191,36,.11);border-color:rgba(251,191,36,.30)}
+.model-rows{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-bottom:18px}
+.model-rows h3{font-size:11px;letter-spacing:.09em;text-transform:uppercase;font-weight:650;color:var(--faint);margin-bottom:10px}
+.model-line{
+  display:flex;gap:10px;align-items:baseline;flex-wrap:wrap;
+  padding:8px 0;border-top:1px solid var(--border);font-size:12.5px;color:var(--muted);line-height:1.5;
+}
+.model-line:first-of-type{border-top:none;padding-top:0}
+.model-line code{font-size:12px;color:var(--text);background:var(--panel2);border:1px solid var(--border);border-radius:6px;padding:1px 6px;white-space:nowrap}
+.media-eps{margin:4px 0 18px}
+.call-row{display:flex;gap:9px;flex-wrap:wrap;align-items:center;margin-bottom:10px}
+.call-row .k{font-size:10.5px;letter-spacing:.09em;text-transform:uppercase;font-weight:650;color:var(--faint)}
+#mediaCopied{font-size:12.5px;color:var(--green);font-weight:600}
+.media-notes{margin-top:14px}
+.table-wrap{overflow-x:auto;border:1px solid var(--border);border-radius:var(--r);background:var(--panel);box-shadow:var(--shadow-sm)}
+table.plans{border-collapse:collapse;width:100%;min-width:600px;font-size:13px}
+table.plans th{
+  text-align:left;font-size:11px;letter-spacing:.09em;text-transform:uppercase;font-weight:650;
+  color:var(--faint);padding:12px 14px;border-bottom:1px solid var(--border);white-space:nowrap;
+}
+table.plans td{padding:12px 14px;border-bottom:1px solid var(--border);color:var(--muted);line-height:1.55;vertical-align:top}
+table.plans tr:last-child td{border-bottom:none}
+table.plans tbody tr:hover td{background:var(--panel2)}
+table.plans td:first-child{color:var(--text);font-weight:650;white-space:nowrap}
+.plan-examples{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:14px;align-items:start}
+.plan-examples .cap{font-size:12px;color:var(--faint);line-height:1.55;margin-top:8px}
+.limits-note{
+  display:flex;gap:11px;margin-top:18px;padding:14px 16px;border-radius:var(--r-sm);
+  background:rgba(251,191,36,.07);border:1px solid rgba(251,191,36,.24);
+  color:var(--muted);font-size:12.5px;line-height:1.65;
+}
+.limits-note svg{width:16px;height:16px;flex:0 0 16px;color:var(--amber);margin-top:2px}
+.limits-note strong{color:var(--text)}
+.limits-note code{font-size:12px;color:var(--text)}
+.output-media{
+  display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;
+  padding:14px;border-bottom:1px solid rgba(255,255,255,.08);background:rgba(255,255,255,.025);
+}
+.output-media:empty{display:none}
+.output-media figure{margin:0;min-width:0}
+.output-media img{
+  display:block;width:100%;height:auto;max-height:360px;object-fit:contain;
+  border-radius:10px;border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.05);
+}
+.output-media figcaption{font-size:11.5px;color:#8b96b0;margin-top:6px}
+.output-media a{color:#7db4ff}
+
+/* ---------- responsive ---------- */
+@media(max-width:1020px){
+  main{padding:36px 28px 64px}
+  .grid3{grid-template-columns:1fr 1fr}
+  .plan-examples{grid-template-columns:1fr}
+  .ep{grid-template-columns:78px minmax(0,1fr) auto}
+  .ep .what{grid-column:2/3}
+  .ep .icon-btn{grid-row:1;grid-column:3;opacity:1}
+}
+@media(max-width:780px){
+  .shell{grid-template-columns:minmax(0,1fr)}
+  .sidebar{
+    position:sticky;top:0;height:auto;z-index:20;flex-direction:row;flex-wrap:wrap;align-items:center;
+    gap:8px 14px;padding:12px 16px;border-right:none;border-bottom:1px solid var(--border);
+    background:var(--panel-solid);
+  }
+  .brand{padding:0}
+  .tagline{display:none}
+  .nav-label,.side-note{display:none}
+  .sidebar .nav{flex-direction:row;flex-wrap:nowrap;overflow-x:auto;order:3;width:100%;padding-bottom:2px;scrollbar-width:none}
+  .sidebar .nav::-webkit-scrollbar{display:none}
+  .nav a{white-space:nowrap;padding:7px 11px}
+  .nav a.active::before{display:none}
+  .nav a .ext{display:none}
+  .side-foot{margin:0 0 0 auto;padding:0}
+  .theme-btn{width:auto;padding:8px 11px}
+  .theme-btn span{display:none}
+  html{scroll-padding-top:118px}
+  section{scroll-margin-top:118px}
+  main{padding:28px 16px 56px}
+  .card{padding:17px}
+  .row,.auth-grid,.grid2,.grid3,.media-grid,.model-rows{grid-template-columns:1fr}
+  .output-media{grid-template-columns:1fr}
+  .ep{grid-template-columns:auto minmax(0,1fr) auto;gap:9px 11px;padding:12px}
+  .ep .what{grid-column:1/-1}
+  pre{padding:14px;font-size:12.3px}
+  .toolbar .btn{flex:1 1 auto}
+  #status{width:100%;justify-content:flex-start}
+  .tabs{display:flex;width:100%}
+  .tabs button{flex:1;padding:7px 6px}
+  .code-note{display:none}
+}
+@media (prefers-reduced-motion: reduce){
+  *,*::before,*::after{transition:none!important;animation:none!important}
+  html{scroll-behavior:auto}
+}
 </style>
 </head>
 <body>
-<h1>gemini-<span>web2api</span> — API docs &amp; playground</h1>
-<p class="sub">OpenAI-compatible Gemini on this machine. Machine-readable spec:
-<a href="/openapi.json">/openapi.json</a> · <a href="/chat">Chat</a> · <a href="/dashboard">Dashboard</a>.
-Your API key is kept only in this browser's localStorage — it is never sent anywhere except this server,
-and the copy-paste snippets below always show a placeholder, never a real key.</p>
+<div class="shell">
 
-<div class="card">
-  <h2 style="margin-top:0">Try it</h2>
-  <div class="row">
-    <div><label for="modelSelect">Model</label>
-      <select id="modelSelect"><option value="gemini-4-neon">gemini-4-neon</option></select></div>
-    <div><label for="apiKey">API key (browser only)</label>
-      <input id="apiKey" type="password" placeholder="gw2a-… or sk-…" autocomplete="off"></div>
-  </div>
-  <div class="row">
-    <div><label for="mode">Call</label>
-      <select id="mode">
-        <option value="chat">POST /v1/chat/completions</option>
-        <option value="chat-tools">Chat + example tool (skills can join in)</option>
-        <option value="skill-web-fetch">POST /v1/skills/web-fetch</option>
-        <option value="skill-delegate">POST /v1/skills/delegate</option>
-        <option value="models">GET /v1/models</option>
-        <option value="skills">GET /v1/skills</option>
-      </select></div>
-    <div><label for="baseUrl">Base URL for clients</label>
-      <input id="baseUrl" class="mono" readonly></div>
-  </div>
-  <label for="prompt">Prompt / input (for delegate: one subtask per line; for web-fetch: a public URL)</label>
-  <textarea id="prompt" rows="3">Say hello in one short sentence.</textarea>
-  <div class="toolbar">
-    <button id="sendBtn" onclick="run(false)">Send</button>
-    <button id="streamBtn" class="ghost" onclick="run(true)">Send (streaming)</button>
-    <span id="status" class="sub" style="margin:0" role="status" aria-live="polite"></span>
-  </div>
-  <label>Output</label>
-  <pre id="output" aria-live="polite">Nothing sent yet.</pre>
-</div>
+  <aside class="sidebar">
+    <a class="brand" href="/dashboard" aria-label="Gemweb2api dashboard">
+      <span class="logo-tile"><svg viewBox="0 0 24 24" aria-hidden="true"><defs><linearGradient id="gwGrad" x1="0" y1="0" x2="24" y2="24" gradientUnits="userSpaceOnUse"><stop stop-color="#4f8cff"/><stop offset=".55" stop-color="#9b72f2"/><stop offset="1" stop-color="#2dd4bf"/></linearGradient></defs><path fill="url(#gwGrad)" d="M12 2c.7 5.8 4.2 9.3 10 10-5.8.7-9.3 4.2-10 10-.7-5.8-4.2-9.3-10-10C7.8 11.3 11.3 7.8 12 2z"/></svg></span>
+      <span><span class="wordmark">Gemweb<span class="g">2api</span></span><span class="tagline">Gemini Web, as an API</span></span>
+    </a>
 
-<div class="card">
-  <h2 style="margin-top:0">Copy-paste snippets</h2>
-  <p class="sub">Correct address for this server, placeholder key. Pick a language, then Copy.</p>
-  <div class="toolbar" role="tablist" aria-label="Snippet language">
-    <button class="ghost" onclick="showSnippet('powershell')">PowerShell</button>
-    <button class="ghost" onclick="showSnippet('curl')">curl</button>
-    <button class="ghost" onclick="showSnippet('python')">Python</button>
-    <button class="ghost" onclick="showSnippet('js')">JavaScript</button>
-    <button onclick="copySnippet()">Copy</button>
-    <span id="copied" class="sub" style="margin:0"></span>
-  </div>
-  <pre id="snippet"></pre>
-</div>
+    <div class="nav-label">Console</div>
+    <nav class="nav" aria-label="Console">
+      <a href="/dashboard"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>Dashboard</a>
+      <a href="/chat"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>Chat</a>
+      <a href="/openapi.json"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H7a2 2 0 0 0-2 2v4a2 2 0 0 1-2 2 2 2 0 0 1 2 2v4a2 2 0 0 0 2 2h1"/><path d="M16 3h1a2 2 0 0 1 2 2v4a2 2 0 0 0 2 2 2 2 0 0 0-2 2v4a2 2 0 0 1-2 2h-1"/></svg>openapi.json<svg class="ext" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7"/><path d="M8 7h9v9"/></svg></a>
+    </nav>
 
-<div class="card">
-  <h2 style="margin-top:0">Endpoints</h2>
-  <div id="endpointList" class="sub">Loading /openapi.json…</div>
-  <h2>Attachments</h2>
-  <p class="sub">Chat content parts accept <span class="mono">image_url</span>, <span class="mono">video_url</span>,
-  <span class="mono">file</span> / <span class="mono">input_file</span> / <span class="mono">document</span> /
-  <span class="mono">file_url</span> (PDF uploaded; txt/md/csv/json/code inlined into the prompt) and
-  <span class="mono">input_audio</span> (mp3/wav/ogg/m4a), as base64 data URLs or public URLs.
-  Private/loopback URLs are refused, and oversize or unsupported files get a clear 400.</p>
-  <h2>Keys, limits, routing</h2>
-  <p class="sub">Dashboard-created keys can carry a model allowlist, requests-per-minute, a daily budget and an
-  expiry (403/429/401 with a JSON error). Send <span class="mono">"user": "someone"</span> and set the account
-  strategy to <span class="mono">affinity</span> to keep one client on one Gemini account.</p>
+    <div class="nav-label">API docs</div>
+    <nav class="nav" id="sectionNav" aria-label="On this page">
+      <a href="#quick-start" data-spy="quick-start"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 3 14h7l-1 8 10-12h-7l1-8z"/></svg>Quick start</a>
+      <a href="#playground" data-spy="playground"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 3 20 12 6 21 6 3"/></svg>Playground</a>
+      <a href="#snippets" data-spy="snippets"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>Snippets</a>
+      <a href="#media" data-spy="media"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21"/></svg>Create images &amp; video</a>
+      <a href="#endpoints" data-spy="endpoints"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg>Endpoints</a>
+      <a href="#skills" data-spy="skills"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2c.7 5.8 4.2 9.3 10 10-5.8.7-9.3 4.2-10 10-.7-5.8-4.2-9.3-10-10C7.8 11.3 11.3 7.8 12 2z"/></svg>Skills &amp; tools</a>
+      <a href="#guides" data-spy="guides"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>Attachments &amp; limits</a>
+    </nav>
+
+    <div class="side-foot">
+      <p class="side-note">Running locally on this machine. Keys stay in your browser; snippets only ever show a placeholder.</p>
+      <button class="theme-btn" id="themeBtn" type="button" onclick="toggleTheme()" aria-label="Switch colour theme">
+        <svg class="sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+        <svg class="moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+        <span id="themeLabel">Light theme</span>
+      </button>
+    </div>
+  </aside>
+
+  <main>
+   <div class="wrap">
+    <span class="eyebrow"><span class="dot"></span>Developer console · local server</span>
+    <h1>Gemini Web,<br>as an <span class="g">OpenAI-compatible API</span></h1>
+    <p class="lede">Point any OpenAI client at this machine and chat, stream, call tools and run
+    skills through your own signed-in Gemini accounts. Try a live request in the playground below,
+    copy a ready-made snippet, or read the machine-readable spec at
+    <a href="/openapi.json"><code>/openapi.json</code></a>.</p>
+    <div class="hero-meta">
+      <span class="url-chip">
+        <span class="k">Base URL</span>
+        <span class="v" id="baseUrlChip">…/v1</span>
+        <button class="icon-btn" type="button" onclick="copyBaseUrl(this)" aria-label="Copy base URL">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>Copy
+        </button>
+      </span>
+      <span class="pill teal">streaming</span>
+      <span class="pill violet">tool calling</span>
+      <span class="pill">multi-account</span>
+    </div>
+
+    <section id="quick-start">
+      <div class="sec-head"><span class="n">01</span><h2>Quick start &amp; authentication</h2></div>
+      <p class="sec-sub">One base URL, one bearer key. Create client keys on the
+      <a href="/dashboard">dashboard</a>, then send them as <span class="mono">Authorization: Bearer …</span>
+      from any app that speaks the OpenAI API.</p>
+      <div class="card">
+        <div class="auth-grid">
+          <div class="field" style="margin:0">
+            <label for="baseUrl">Base URL for clients</label>
+            <div class="input-wrap">
+              <input id="baseUrl" class="mono" readonly>
+              <button class="btn ghost small" type="button" onclick="copyBaseUrl(this)">Copy</button>
+            </div>
+            <p class="hint">Use this exact address as the <span class="mono">base_url</span> in OpenAI SDKs and tools.</p>
+          </div>
+          <div class="field" style="margin:0">
+            <label for="apiKey">API key (browser only)</label>
+            <input id="apiKey" type="password" placeholder="gw2a-… or sk-…" autocomplete="off">
+            <p class="hint">Only needed if this server requires a key. Changing it reloads the model list.</p>
+          </div>
+        </div>
+        <div class="auth-note">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-3.6 8-10V5l-8-3-8 3v7c0 6.4 8 10 8 10z"/><path d="m9 11.5 2 2 4-4.5"/></svg>
+          <span>Your API key is kept only in this browser's localStorage — it is never sent anywhere
+          except this server, and the copy-paste snippets below always show
+          <code>YOUR_API_KEY</code>, never a real key.</span>
+        </div>
+      </div>
+    </section>
+
+    <section id="playground">
+      <div class="sec-head"><span class="n">02</span><h2>Playground</h2></div>
+      <p class="sec-sub">A real request against this server, not a mock. Pick a model and a call,
+      then send it plain or with streaming to watch tokens arrive as they are generated.</p>
+      <div class="card">
+        <div class="row">
+          <div class="field"><label for="modelSelect">Model</label>
+            <select id="modelSelect"><option value="gemini-4-neon">gemini-4-neon</option></select></div>
+          <div class="field"><label for="mode">Call</label>
+            <select id="mode">
+              <option value="chat">POST /v1/chat/completions</option>
+              <option value="chat-tools">Chat + example tool (skills can join in)</option>
+              <option value="image">POST /v1/images/generations (Nano Banana 3)</option>
+              <option value="skill-web-fetch">POST /v1/skills/web-fetch</option>
+              <option value="skill-delegate">POST /v1/skills/delegate</option>
+              <option value="models">GET /v1/models</option>
+              <option value="skills">GET /v1/skills</option>
+            </select></div>
+        </div>
+        <div class="field" style="margin:0">
+          <label for="prompt">Prompt / input</label>
+          <textarea id="prompt" rows="3">Say hello in one short sentence.</textarea>
+          <p class="hint">For delegate: one subtask per line. For web-fetch: a public URL.
+          For images: describe the picture — Nano Banana 3 is used unless an image model is
+          selected above, and the returned images render over the JSON. Video is snippet-only
+          here; <a href="/chat">/chat</a> has the full progress UI.</p>
+        </div>
+        <div class="toolbar">
+          <button class="btn" id="sendBtn" type="button" onclick="run(false)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m22 2-7 20-4-9-9-4z"/><path d="M22 2 11 13"/></svg>Send</button>
+          <button class="btn ghost" id="streamBtn" type="button" onclick="run(true)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12h4l3-8 4 16 3-8h6"/></svg>Send (streaming)</button>
+          <span id="status" role="status" aria-live="polite"></span>
+        </div>
+        <label>Output</label>
+        <div class="code" id="outputCode">
+          <div class="code-head">
+            <span class="dots"><i></i><i></i><i></i></span>
+            <span class="code-title">response</span>
+            <span class="spacer"></span>
+            <span class="spinner" aria-hidden="true"></span>
+            <button class="icon-btn" type="button" onclick="copyOutput(this)">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>Copy</button>
+          </div>
+          <div class="output-media" id="outputMedia"></div>
+          <pre id="output" class="wrap-text" aria-live="polite">Nothing sent yet. Press Send and the raw response lands here.</pre>
+        </div>
+      </div>
+    </section>
+
+    <section id="snippets">
+      <div class="sec-head"><span class="n">03</span><h2>Copy-paste snippets</h2></div>
+      <p class="sec-sub">Correct address for this server and the model selected above, with a
+      placeholder key. PowerShell first — paste it straight into a Windows terminal.</p>
+      <div class="card">
+        <div class="toolbar" style="margin-top:0">
+          <div class="tabs" role="tablist" aria-label="Snippet language">
+            <button type="button" role="tab" data-snip="powershell" aria-selected="true" onclick="showSnippet('powershell')">PowerShell</button>
+            <button type="button" role="tab" data-snip="curl" aria-selected="false" onclick="showSnippet('curl')">curl</button>
+            <button type="button" role="tab" data-snip="python" aria-selected="false" onclick="showSnippet('python')">Python</button>
+            <button type="button" role="tab" data-snip="js" aria-selected="false" onclick="showSnippet('js')">JavaScript</button>
+          </div>
+          <span style="flex:1"></span>
+          <span id="copied" role="status" aria-live="polite"></span>
+          <button class="btn small" type="button" onclick="copySnippet()">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>Copy</button>
+        </div>
+        <div class="code">
+          <div class="code-head">
+            <span class="dots"><i></i><i></i><i></i></span>
+            <span class="code-title" id="snippetTitle">request.ps1</span>
+            <span class="spacer"></span>
+            <span class="code-title code-note">YOUR_API_KEY stays a placeholder</span>
+          </div>
+          <pre id="snippet"></pre>
+        </div>
+      </div>
+    </section>
+
+    <section id="media">
+      <div class="sec-head"><span class="n">04</span><h2>Create images &amp; video</h2></div>
+      <p class="sec-sub">The same base URL and bearer key also create pictures and clips through
+      your signed-in Gemini accounts — <strong>Nano Banana 3</strong> for image generation and
+      edits, <strong>Gemini Omni 1.2 Flash</strong> for video jobs. Images come back in one
+      OpenAI-shaped response; video is a job you create, then poll until it finishes.</p>
+
+      <div class="media-grid">
+        <article class="tile media-hero">
+          <span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21"/></svg></span>
+          <h3>Nano Banana 3</h3>
+          <span class="model-id">nano-banana-3 · default image model</span>
+          <p>Google's best image model: precision object edits, layers, transparent backgrounds
+          and character consistency, native 1K/2K with 4K/8K upscale, up to 4 images at once
+          (10 on Pro/Ultra). Aspect ratios 16:9, 4:3, 1:1, 3:4 and 9:16; output carries SynthID.</p>
+          <div class="pills"><span class="pill teal">generate</span><span class="pill violet">edit</span><span class="pill">transparent background</span><span class="pill">1K/2K · 4K/8K upscale</span><span class="pill">up to 4–10</span></div>
+          <button class="btn ghost small" type="button" onclick="tryCall('image')">Try it in the playground</button>
+        </article>
+        <article class="tile media-hero">
+          <span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 3 20 12 6 21 6 3"/></svg></span>
+          <h3>Gemini Omni 1.2 Flash</h3>
+          <span class="model-id">gemini-omni-1.2-flash · default video model</span>
+          <p>Gemini's video generation and editing model: 3–10 second clips (15 seconds on Ultra),
+          from a prompt alone or guided by image and video inputs. Video in the Gemini app is a
+          paid Google AI plan feature.</p>
+          <div class="pills"><span class="pill teal">generate</span><span class="pill violet">edit</span><span class="pill">3–10s · 15s Ultra</span><span class="pill">image input</span><span class="pill amber">paid plan</span></div>
+          <button class="btn ghost small" type="button" onclick="showMediaCall('video');document.getElementById('mediaSnippetCard').scrollIntoView({behavior:'smooth', block:'start'})">See the video snippet</button>
+        </article>
+      </div>
+
+      <div class="model-rows">
+        <div class="card">
+          <h3>More image models</h3>
+          <div class="model-line"><code>nano-banana-pro</code><span>Paid tier, the most control.</span></div>
+          <div class="model-line"><code>nano-banana-2.1</code><span>Previous generation, refined.</span></div>
+          <div class="model-line"><code>nano-banana-2</code><span>Fast, dependable everyday images.</span></div>
+          <div class="model-line"><code>nano-banana-2-lite</code><span>The speed-first variant.</span></div>
+          <div class="model-line"><code>nano-banana</code><span>The original (Gemini 2.5 Flash Image).</span></div>
+          <div class="model-line"><code>imagen-4</code><span>Dedicated text-to-image.</span></div>
+        </div>
+        <div class="card">
+          <h3>More video models</h3>
+          <div class="model-line"><code>veo-3.1</code><span>8 seconds, native audio, up to 4K by tier.</span></div>
+          <div class="model-line"><code>veo-3.1-fast</code><span>The quicker Veo 3.1 tier.</span></div>
+          <div class="model-line"><code>veo-3.1-lite</code><span>The lightest Veo 3.1 tier, 720p and up.</span></div>
+          <div class="model-line"><span><code>GET /v1/models</code> lists every model with its
+          <code>kind</code>, capabilities, <code>required_plan</code> and whether it is
+          <code>available</code> on your connected accounts. Aliases work too:
+          <code>gemini-omni</code>, <code>veo</code>, <code>imagen</code>.</span></div>
+        </div>
+      </div>
+
+      <div class="media-eps">
+        <div class="ep"><span class="method m-post">POST</span><span class="path">/v1/images/generations</span><span class="what">Create images from a prompt — {model, prompt, n, aspect_ratio, response_format}.</span><button class="icon-btn" type="button" data-path="/v1/images/generations" onclick="copyText(this.dataset.path, this)" aria-label="Copy path /v1/images/generations">Copy</button></div>
+        <div class="ep"><span class="method m-post">POST</span><span class="path">/v1/images/edits</span><span class="what">Edit one or more images (JSON URL / data URL, or multipart file parts).</span><button class="icon-btn" type="button" data-path="/v1/images/edits" onclick="copyText(this.dataset.path, this)" aria-label="Copy path /v1/images/edits">Copy</button></div>
+        <div class="ep"><span class="method m-post">POST</span><span class="path">/v1/videos/generations</span><span class="what">Start a video job (202). Alias: POST /v1/videos. Or send "wait": true.</span><button class="icon-btn" type="button" data-path="/v1/videos/generations" onclick="copyText(this.dataset.path, this)" aria-label="Copy path /v1/videos/generations">Copy</button></div>
+        <div class="ep"><span class="method m-get">GET</span><span class="path">/v1/videos/{id}</span><span class="what">Poll a video job: queued, running, succeeded (with data URLs) or failed.</span><button class="icon-btn" type="button" data-path="/v1/videos/{id}" onclick="copyText(this.dataset.path, this)" aria-label="Copy path /v1/videos/{id}">Copy</button></div>
+        <div class="ep"><span class="method m-get">GET</span><span class="path">/v1/plan</span><span class="what">Best connected plan, account counts and the limits your clients should clamp to.</span><button class="icon-btn" type="button" data-path="/v1/plan" onclick="copyText(this.dataset.path, this)" aria-label="Copy path /v1/plan">Copy</button></div>
+      </div>
+
+      <div class="card" id="mediaSnippetCard">
+        <div class="call-row">
+          <span class="k">Call</span>
+          <div class="tabs" role="tablist" aria-label="Media call">
+            <button type="button" role="tab" data-media-call="image" aria-selected="true" onclick="showMediaCall('image')">Generate image</button>
+            <button type="button" role="tab" data-media-call="edit" aria-selected="false" onclick="showMediaCall('edit')">Edit image</button>
+            <button type="button" role="tab" data-media-call="video" aria-selected="false" onclick="showMediaCall('video')">Video job</button>
+          </div>
+        </div>
+        <div class="toolbar" style="margin:0 0 14px">
+          <div class="tabs" role="tablist" aria-label="Media snippet language">
+            <button type="button" role="tab" data-media-snip="powershell" aria-selected="true" onclick="showMediaSnippet('powershell')">PowerShell</button>
+            <button type="button" role="tab" data-media-snip="curl" aria-selected="false" onclick="showMediaSnippet('curl')">curl</button>
+            <button type="button" role="tab" data-media-snip="python" aria-selected="false" onclick="showMediaSnippet('python')">Python</button>
+            <button type="button" role="tab" data-media-snip="js" aria-selected="false" onclick="showMediaSnippet('js')">JavaScript</button>
+          </div>
+          <span style="flex:1"></span>
+          <span id="mediaCopied" role="status" aria-live="polite"></span>
+          <button class="btn small" type="button" onclick="copyMediaSnippet()">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>Copy</button>
+        </div>
+        <div class="code">
+          <div class="code-head">
+            <span class="dots"><i></i><i></i><i></i></span>
+            <span class="code-title" id="mediaSnippetTitle">create-image.ps1</span>
+            <span class="spacer"></span>
+            <span class="code-title code-note">YOUR_API_KEY stays a placeholder</span>
+          </div>
+          <pre id="mediaSnippet"></pre>
+        </div>
+      </div>
+
+      <div class="grid2 media-notes">
+        <article class="tile guide">
+          <h3>Images, in detail</h3>
+          <p>Optional fields: <code>n</code>, <code>aspect_ratio</code> (or an OpenAI-style
+          <code>size</code> such as <code>"1024x1024"</code>, mapped to an aspect),
+          <code>resolution</code>, <code>quality</code>, <code>style</code>,
+          <code>transparent_background</code>, <code>user</code> and
+          <code>response_format</code> — <code>"url"</code> (default) or <code>"b64_json"</code>.
+          You get <code>{created, model, data: [{url}], text}</code> back. Edits take
+          <code>image</code> or <code>images</code> as public URLs or data URLs in JSON, or
+          multipart file parts named <code>image</code>. Generated links can expire, so save
+          anything you want to keep.</p>
+        </article>
+        <article class="tile guide">
+          <h3>Video jobs, in detail</h3>
+          <p>Optional fields: <code>duration</code> (seconds), <code>aspect_ratio</code>,
+          <code>resolution</code>, <code>image</code> / <code>images</code> /
+          <code>reference_images</code>, <code>audio</code> and <code>user</code>. By default you
+          get <code>202 {id: "vid_…", status: "queued"}</code> and poll
+          <code>GET /v1/videos/{id}</code> every few seconds; <code>"wait": true</code> blocks
+          instead (with <code>wait_timeout</code>). Jobs are stored on this machine and visible
+          to any valid key on this local gateway. The playground keeps video snippet-only —
+          <a href="/chat">/chat</a> has the full progress UI, inline player and download.</p>
+        </article>
+      </div>
+
+      <h3 class="subhead">Plans — detected automatically, per account</h3>
+      <p class="sec-sub">Each connected Gemini account is checked for its Google AI plan —
+      <strong>Free, Plus, Pro, Ultra</strong>, or <strong>Unknown</strong> when the evidence is
+      not strong enough to call it. Detection is best effort and conservative: upsell text never
+      promotes a Free account, a clear upstream paywall is remembered for that capability, and a
+      success on a gated feature confirms it. Requests route to the lowest sufficient plan first,
+      so a Pro account is not spent on work a Free one can do; Unknown accounts are still tried
+      when no known-capable account exists, never locked out on a failed detection. If detection
+      stays Unknown (or gets it wrong), set the plan by hand on the account card in the
+      <a href="/dashboard">dashboard</a> — Auto, Free, Plus, Pro or Ultra — and Renew re-detects.</p>
+
+      <div class="table-wrap">
+        <table class="plans">
+          <thead><tr><th>Plan</th><th>Chat</th><th>Images</th><th>Video</th></tr></thead>
+          <tbody>
+            <tr><td>Free</td><td>Standard models</td>
+              <td>Nano Banana 3, up to 4 at once, 1K. No Nano Banana Pro.</td>
+              <td>No Omni video.</td></tr>
+            <tr><td>Plus</td><td>Higher limits</td>
+              <td>Higher limits; Nano Banana Pro access may vary.</td>
+              <td>Uncertain — may vary, so nothing is promised here.</td></tr>
+            <tr><td>Pro</td><td>Pro chat models</td>
+              <td>Nano Banana Pro, up to 10 at once, 2K (4K/8K upscale where the model supports it).</td>
+              <td>Gemini Omni up to 10 seconds.</td></tr>
+            <tr><td>Ultra</td><td>Highest limits</td>
+              <td>Best tiers and resolutions.</td>
+              <td>Gemini Omni up to 15 seconds.</td></tr>
+            <tr><td>Unknown</td><td>Attempted, with a warning</td>
+              <td>Attempted — never locked out on failed detection alone.</td>
+              <td>Attempted; set the plan manually if you know it.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="plan-examples">
+        <div>
+          <div class="code">
+            <div class="code-head"><span class="dots"><i></i><i></i><i></i></span>
+              <span class="code-title">GET /v1/plan · Authorization: Bearer YOUR_API_KEY</span></div>
+<pre>{
+  "best_plan": "pro",
+  "plans": { "free": 1, "plus": 0, "pro": 1, "ultra": 0, "unknown": 0 },
+  "accounts_total": 2,
+  "accounts_healthy": 2,
+  "limits": {
+    "max_images": 10,
+    "max_video_seconds": 10,
+    "image_resolutions": ["1K", "2K"],
+    "video": true,
+    "nano_banana_pro": true
+  }
+}</pre>
+          </div>
+          <p class="cap">The shape — your values come from the accounts actually connected.
+          <span class="mono">GET /v1/models</span> carries the per-model side:
+          <span class="mono">required_plan</span>, <span class="mono">plan_limits</span>,
+          <span class="mono">available</span> (null means unknown, not locked) and a plain
+          <span class="mono">lock_reason</span> such as “Needs Google AI Pro — connected
+          accounts: Free”.</p>
+        </div>
+        <div>
+          <div class="code">
+            <div class="code-head"><span class="dots"><i></i><i></i><i></i></span>
+              <span class="code-title">auto_fallback · opt-in, never silent</span></div>
+<pre># in the request body:
+{ "model": "nano-banana-pro", "n": 10, "auto_fallback": true }
+
+# added to the response when a substitution happened:
+"fallback": {
+  "requested_model": "nano-banana-pro",
+  "used_model": "nano-banana-3",
+  "reason": "Nano Banana Pro needs Google AI Pro",
+  "clamped": { "n": 4 }
+}</pre>
+          </div>
+          <p class="cap">Without <span class="mono">auto_fallback</span> (the default), a model or
+          option over your best connected plan — too many images, too long a clip, too high a
+          resolution — is a clear JSON error naming the limit and the plan it needs. With it, the
+          best available model is substituted and options are clamped, and the response always
+          reports exactly what changed.</p>
+        </div>
+      </div>
+
+      <div class="limits-note">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-5M12 8h.01"/></svg>
+        <span><strong>The honest limits.</strong> Generation runs on your signed-in Gemini
+        account, so it depends on that account being connected and healthy, and on its plan
+        limits: Omni video needs a paid Google AI plan, and Veo lives in Flow and the Gemini API,
+        so it may not be reachable through Gemini Web cookies at all. Plan detection reads
+        upstream markers that Google can change at any time, and Google sets the real limits —
+        the table above is the best-known map, upstream is the final judge. When something is not
+        available you get a clear error naming the likely cause, never fake media: nothing here
+        invents an image, a clip or a plan.</span>
+      </div>
+    </section>
+
+    <section id="endpoints">
+      <div class="sec-head"><span class="n">05</span><h2>Endpoint reference</h2></div>
+      <p class="sec-sub">Live from <a href="/openapi.json">/openapi.json</a>, so it always matches
+      the server you are running. Hover a row to copy its path.</p>
+      <div id="endpointList"><p class="skeleton">Loading /openapi.json…</p></div>
+    </section>
+
+    <section id="skills">
+      <div class="sec-head"><span class="n">06</span><h2>Skills &amp; tool calling</h2></div>
+      <p class="sec-sub">Beyond plain chat, the gateway can fetch the web, fan work out to
+      sub-agents, and hand the model your own functions. Each card loads the matching
+      call into the playground.</p>
+      <div class="grid3">
+        <article class="tile">
+          <span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="5" r="3"/><circle cx="5" cy="19" r="3"/><circle cx="19" cy="19" r="3"/><path d="M12 8v4M12 12 6.5 16.5M12 12l5.5 4.5"/></svg></span>
+          <h3>Delegate to sub-agents</h3>
+          <span class="route">POST /v1/skills/delegate</span>
+          <p>Send a list of subtasks and let several agents work them in parallel, then
+          collect one combined answer. In the playground, write one subtask per line.</p>
+          <button class="btn ghost small" type="button" onclick="tryCall('skill-delegate')">Try delegate</button>
+        </article>
+        <article class="tile">
+          <span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 0 20 15.3 15.3 0 0 1 0-20z"/></svg></span>
+          <h3>Fetch a web page</h3>
+          <span class="route">POST /v1/skills/web-fetch</span>
+          <p>Pull a public URL into clean text your prompts can use. Private and loopback
+          addresses are refused, so the skill can never reach inside your network.</p>
+          <button class="btn ghost small" type="button" onclick="tryCall('skill-web-fetch')">Try web-fetch</button>
+        </article>
+        <article class="tile">
+          <span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a4.5 4.5 0 0 0-6 6L3 18v3h3l5.7-5.7a4.5 4.5 0 0 0 6-6L14 13l-3-3 3.7-3.7z"/></svg></span>
+          <h3>Your own tools</h3>
+          <span class="route">POST /v1/chat/completions · tools</span>
+          <p>Pass OpenAI-style <code>tools</code> and the model answers with
+          <code>tool_calls</code> — skills can join in too. The playground ships a
+          <code>get_weather</code> example; list everything with <code>GET /v1/skills</code>.</p>
+          <button class="btn ghost small" type="button" onclick="tryCall('chat-tools')">Try tool calling</button>
+        </article>
+      </div>
+    </section>
+
+    <section id="guides">
+      <div class="sec-head"><span class="n">07</span><h2>Attachments, keys &amp; routing</h2></div>
+      <div class="grid2">
+        <article class="tile guide">
+          <h3>Attachments</h3>
+          <p>Chat content parts accept <code>image_url</code>, <code>video_url</code>,
+          <code>file</code> / <code>input_file</code> / <code>document</code> /
+          <code>file_url</code> (PDF uploaded; txt/md/csv/json/code inlined into the prompt) and
+          <code>input_audio</code> (mp3/wav/ogg/m4a), as base64 data URLs or public URLs.
+          Private/loopback URLs are refused, and oversize or unsupported files get a clear 400.</p>
+        </article>
+        <article class="tile guide">
+          <h3>Keys, limits, routing</h3>
+          <p>Dashboard-created keys can carry a model allowlist, requests-per-minute, a daily budget and an
+          expiry (403/429/401 with a JSON error). Send <code>"user": "someone"</code> and set the account
+          strategy to <code>affinity</code> to keep one client on one Gemini account.</p>
+        </article>
+      </div>
+    </section>
+
+    <footer>
+      <span>Gemweb2api — Gemini Web, as an API. This page talks only to your local server.</span>
+      <span><a href="/dashboard">Dashboard</a> · <a href="/chat">Chat</a> · <a href="/openapi.json">openapi.json</a></span>
+    </footer>
+   </div>
+  </main>
 </div>
 
 <script>
@@ -5874,10 +10650,39 @@ const origin = location.origin;
 let snippetKind = 'powershell';
 $('apiKey').value = localStorage.getItem(KEY) || '';
 $('baseUrl').value = origin + '/v1';
+$('baseUrlChip').textContent = origin + '/v1';
 $('apiKey').addEventListener('change', () => { localStorage.setItem(KEY, $('apiKey').value.trim()); loadModels(); });
 $('modelSelect').addEventListener('change', () => showSnippet(snippetKind));
 function esc(s){ return String(s==null?'':s).replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
 function headers(){ const h = {'Content-Type':'application/json'}; const k = $('apiKey').value.trim(); if(k) h['Authorization'] = 'Bearer ' + k; return h; }
+
+/* --- theme (shared 'gw2a_theme' key; head script applied it before paint) --- */
+function syncThemeLabel(){
+  $('themeLabel').textContent = document.documentElement.dataset.theme === 'light' ? 'Dark theme' : 'Light theme';
+}
+function toggleTheme(){
+  const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
+  document.documentElement.dataset.theme = next;
+  try{ localStorage.setItem('gw2a_theme', next); }catch(e){}
+  syncThemeLabel();
+}
+syncThemeLabel();
+
+/* --- small copy helpers (never copy a key: only the base URL, a path, or visible output) --- */
+async function copyText(text, btn){
+  try{
+    await navigator.clipboard.writeText(text);
+    if(btn){ const old = btn.innerHTML; btn.textContent = 'Copied'; setTimeout(() => { btn.innerHTML = old; }, 1400); }
+  }catch(e){ if(btn) btn.textContent = 'Select it'; }
+}
+function copyBaseUrl(btn){ copyText($('baseUrl').value, btn); }
+function copyOutput(btn){ copyText($('output').textContent, btn); }
+function tryCall(mode){
+  $('mode').value = mode;
+  document.getElementById('playground').scrollIntoView({behavior:'smooth', block:'start'});
+  $('prompt').focus({preventScroll:true});
+}
+
 async function loadModels(){
   try{
     const r = await fetch('/v1/models', {headers: headers()});
@@ -5889,18 +10694,38 @@ async function loadModels(){
     showSnippet(snippetKind);
   }catch(e){}
 }
+function endpointGroup(path){
+  if(path.indexOf('/v1/images') === 0 || path.indexOf('/v1/videos') === 0) return 'Images & video';
+  if(path === '/v1/plan') return 'Chat & models';
+  if(path.indexOf('/v1/skills') === 0) return 'Skills';
+  if(path.indexOf('/v1/') === 0) return 'Chat & models';
+  if(path.indexOf('/admin') === 0) return 'Admin';
+  return 'Server & pages';
+}
 async function loadEndpoints(){
   try{
     const spec = await (await fetch('/openapi.json')).json();
-    const rows = [];
+    const order = ['Chat & models', 'Images & video', 'Skills', 'Admin', 'Server & pages'];
+    const groups = {};
     Object.keys(spec.paths).sort().forEach(path=>{
       Object.keys(spec.paths[path]).forEach(method=>{
-        rows.push('<tr><td class="mono">'+esc(method.toUpperCase())+'</td><td class="mono">'+esc(path)+'</td><td>'+esc(spec.paths[path][method].summary||'')+'</td></tr>');
+        const m = method.toUpperCase();
+        const cls = ['GET','POST','PUT','PATCH','DELETE'].indexOf(m) >= 0 ? 'm-' + m.toLowerCase() : 'm-other';
+        const row = '<div class="ep"><span class="method ' + cls + '">' + esc(m) + '</span>' +
+          '<span class="path">' + esc(path) + '</span>' +
+          '<span class="what">' + esc(spec.paths[path][method].summary||'') + '</span>' +
+          '<button class="icon-btn" type="button" data-path="' + esc(path) + '" onclick="copyText(this.dataset.path, this)" aria-label="Copy path ' + esc(path) + '">Copy</button></div>';
+        const g = endpointGroup(path);
+        (groups[g] = groups[g] || []).push(row);
       });
     });
-    $('endpointList').innerHTML = '<table><thead><tr><th>Method</th><th>Path</th><th>What</th></tr></thead><tbody>'+rows.join('')+'</tbody></table>';
-  }catch(e){ $('endpointList').textContent = 'Could not load /openapi.json.'; }
+    $('endpointList').innerHTML = order.filter(g=>groups[g]).map(g=>
+      '<div class="ep-group"><h3>' + esc(g) + '</h3>' + groups[g].join('') + '</div>').join('')
+      || '<p class="skeleton">The spec lists no endpoints.</p>';
+  }catch(e){ $('endpointList').innerHTML = '<p class="skeleton">Could not load /openapi.json.</p>'; }
 }
+const IMAGE_MODELS = ['nano-banana-3','nano-banana-pro','nano-banana-2.1','nano-banana-2',
+  'nano-banana-2-lite','nano-banana','imagen-4'];
 function requestFor(stream){
   const mode = $('mode').value, model = $('modelSelect').value, text = $('prompt').value.trim();
   if(mode === 'models') return {method:'GET', url:'/v1/models'};
@@ -5908,6 +10733,9 @@ function requestFor(stream){
   if(mode === 'skill-web-fetch') return {method:'POST', url:'/v1/skills/web-fetch', body:{args:{url:text}}};
   if(mode === 'skill-delegate') return {method:'POST', url:'/v1/skills/delegate',
     body:{model:model, args:{subtasks:text.split('\n').filter(Boolean).map(t=>({task:t}))}}};
+  if(mode === 'image') return {method:'POST', url:'/v1/images/generations', media:'image',
+    body:{model: IMAGE_MODELS.indexOf(model) >= 0 ? model : 'nano-banana-3',
+          prompt:text, n:1, response_format:'url'}};
   const body = {model:model, messages:[{role:'user', content:text}], stream:!!stream};
   if(mode === 'chat-tools') body.tools = [{type:'function', function:{name:'get_weather',
     description:'Get the weather for a city',
@@ -5916,12 +10744,17 @@ function requestFor(stream){
 }
 async function run(stream){
   const req = requestFor(stream);
-  $('output').textContent = '…'; $('status').textContent = req.method + ' ' + req.url;
+  $('output').textContent = '…';
+  $('outputMedia').innerHTML = '';
+  $('status').className = 'running';
+  $('status').textContent = req.method + ' ' + req.url;
+  $('outputCode').classList.add('running');
   $('sendBtn').disabled = $('streamBtn').disabled = true;
   const started = Date.now();
   try{
     const res = await fetch(req.url, {method:req.method, headers:headers(),
       body: req.body ? JSON.stringify(req.body) : undefined});
+    $('status').className = res.ok ? 'done' : 'failed';
     $('status').innerHTML = req.method + ' ' + esc(req.url) + ' → HTTP ' + res.status +
       ' in ' + (Date.now()-started) + ' ms';
     if(req.stream && res.ok && res.body){
@@ -5948,15 +10781,24 @@ async function run(stream){
         }
       }
       $('output').textContent = full || '(empty stream)';
+      $('status').innerHTML = req.method + ' ' + esc(req.url) + ' → HTTP ' + res.status +
+        ' · streaming finished in ' + (Date.now()-started) + ' ms';
       return;
     }
     const text = await res.text();
-    try{ $('output').textContent = JSON.stringify(JSON.parse(text), null, 2); }
+    let parsed = null;
+    try{ parsed = JSON.parse(text); $('output').textContent = JSON.stringify(parsed, null, 2); }
     catch(e){ $('output').textContent = text; }
+    if(req.media === 'image' && res.ok && parsed) renderOutputImages(parsed);
     if(!res.ok) $('output').textContent = 'HTTP ' + res.status + '\n' + $('output').textContent;
   }catch(e){
+    $('status').className = 'failed';
+    $('status').textContent = req.method + ' ' + req.url + ' → failed';
     $('output').innerHTML = '<span class="err">Request failed: ' + esc(e && e.message ? e.message : e) + '</span>';
-  }finally{ $('sendBtn').disabled = $('streamBtn').disabled = false; }
+  }finally{
+    $('sendBtn').disabled = $('streamBtn').disabled = false;
+    $('outputCode').classList.remove('running');
+  }
 }
 function snippets(){
   const model = $('modelSelect').value;
@@ -5998,12 +10840,305 @@ js: [
 'const data = await res.json();',
 'console.log(data.choices[0].message.content);'].join('\n')};
 }
-function showSnippet(kind){ snippetKind = kind; $('snippet').textContent = snippets()[kind]; $('copied').textContent = ''; }
+
+/* Safe, tiny syntax highlighter for our own generated snippets only.
+   It tokenises the RAW text and esc()s every segment before wrapping it,
+   so nothing unescaped can reach innerHTML, and stripping the spans
+   gives back the snippet character-for-character (Copy stays exact).
+   Comments are whole lines starting with # — deliberately no // rule,
+   so http:// URLs are never mistaken for comments. */
+function highlightCode(src){
+  const re = /("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|(\$[A-Za-z_]\w*)|\b(Invoke-RestMethod|ConvertTo-Json|OpenAI|curl|from|import|const|let|await|new|return|true|false|null|print|fetch|console|JSON)\b|(\b\d+(?:\.\d+)?\b)|(\s-[A-Za-z][\w-]*)/g;
+  return String(src).split('\n').map(line=>{
+    if(/^\s*#/.test(line)) return '<span class="tok-com">' + esc(line) + '</span>';
+    let out = '', last = 0, m;
+    re.lastIndex = 0;
+    while((m = re.exec(line)) !== null){
+      out += esc(line.slice(last, m.index));
+      const cls = m[1] ? 'tok-str' : m[2] ? 'tok-var' : m[3] ? 'tok-kw' : m[4] ? 'tok-num' : 'tok-flag';
+      if(m[5]){ out += esc(m[0].charAt(0)) + '<span class="' + cls + '">' + esc(m[0].slice(1)) + '</span>'; }
+      else out += '<span class="' + cls + '">' + esc(m[0]) + '</span>';
+      last = m.index + m[0].length;
+      if(m[0].length === 0) re.lastIndex++;
+    }
+    return out + esc(line.slice(last));
+  }).join('\n');
+}
+const SNIPPET_FILES = {powershell:'request.ps1', curl:'request.sh', python:'request.py', js:'request.js'};
+function showSnippet(kind){
+  snippetKind = kind;
+  $('snippet').innerHTML = highlightCode(snippets()[kind]);
+  $('snippetTitle').textContent = SNIPPET_FILES[kind] || 'request';
+  document.querySelectorAll('[data-snip]').forEach(b=>{
+    b.setAttribute('aria-selected', b.dataset.snip === kind ? 'true' : 'false');
+  });
+  $('copied').textContent = '';
+}
 async function copySnippet(){
   try{ await navigator.clipboard.writeText($('snippet').textContent); $('copied').textContent = 'Copied.'; }
   catch(e){ $('copied').textContent = 'Copy blocked by the browser — select the text instead.'; }
 }
+
+
+/* --- playground image output: scheme-checked URLs only, everything esc()d.
+   http/https and raster data:image URLs render; anything else (javascript:,
+   data:text/html, SVG data URLs, quoted/whitespace tricks) is dropped and
+   the raw JSON below still shows exactly what the server sent. --- */
+function safeImageUrl(u){
+  if(typeof u !== 'string') return '';
+  u = u.trim();
+  if(/^https?:\/\/[^\s"'<>]+$/i.test(u)) return u;
+  if(/^data:image\/(png|jpe?g|gif|webp|avif);base64,[A-Za-z0-9+/=]+$/i.test(u)) return u;
+  return '';
+}
+function renderOutputImages(j){
+  const items = (j && Array.isArray(j.data)) ? j.data : [];
+  const figs = [];
+  items.forEach((item, i)=>{
+    let url = item ? safeImageUrl(item.url) : '';
+    if(!url && item && typeof item.b64_json === 'string' && /^[A-Za-z0-9+/=]+$/.test(item.b64_json.trim())){
+      url = 'data:image/png;base64,' + item.b64_json.trim();
+    }
+    if(!url) return;
+    const open = /^https?:/i.test(url)
+      ? ' · <a href="' + esc(url) + '" target="_blank" rel="noopener noreferrer">open full size</a>' : '';
+    figs.push('<figure><img src="' + esc(url) + '" alt="Generated image ' + (i+1) + '" loading="lazy">' +
+      '<figcaption>Image ' + (i+1) + open + '</figcaption></figure>');
+  });
+  $('outputMedia').innerHTML = figs.join('');
+}
+
+/* --- image / video snippets: same pattern as the chat snippets above
+   (this server's origin, YOUR_API_KEY placeholder, the safe highlighter,
+   copy via textContent so what you paste is character-exact). --- */
+let mediaSnippetKind = 'powershell';
+let mediaSnippetCall = 'image';
+function mediaSnippets(){
+  const img = origin + '/v1/images/generations';
+  const edit = origin + '/v1/images/edits';
+  const vid = origin + '/v1/videos/generations';
+  const prompt = 'A faceted glass fox in a neon city at dusk, cinematic light';
+  return {
+image: {
+powershell: [
+'$headers = @{ Authorization = "Bearer YOUR_API_KEY"; "Content-Type" = "application/json" }',
+'$body = @{',
+'  model = "nano-banana-3"',
+'  prompt = "' + prompt + '"',
+'  n = 2',
+'  aspect_ratio = "16:9"',
+'  response_format = "url"',
+'} | ConvertTo-Json -Depth 5',
+'$result = Invoke-RestMethod -Method Post -Uri "' + img + '" -Headers $headers -Body $body',
+'$result.data | ForEach-Object { $_.url }',
+'',
+'# Nano Banana 3 is the default image model; omit model and you still get it.'].join('\n'),
+curl: [
+'curl ' + img + ' \\',
+'  -H "Authorization: Bearer YOUR_API_KEY" \\',
+'  -H "Content-Type: application/json" \\',
+'  -d \'{"model":"nano-banana-3","prompt":"' + prompt + '","n":2,"aspect_ratio":"16:9","response_format":"url"}\'',
+'',
+'# -> {"created": ..., "model": "nano-banana-3", "data": [{"url": "..."}], "text": "..."}'].join('\n'),
+python: [
+'# pip install requests',
+'import requests',
+'',
+'r = requests.post(',
+'    "' + img + '",',
+'    headers={"Authorization": "Bearer YOUR_API_KEY"},',
+'    json={',
+'        "model": "nano-banana-3",',
+'        "prompt": "' + prompt + '",',
+'        "n": 2,',
+'        "aspect_ratio": "16:9",',
+'        "response_format": "url",',
+'    },',
+'    timeout=300,',
+')',
+'r.raise_for_status()',
+'print([item["url"] for item in r.json()["data"]])'].join('\n'),
+js: [
+'const res = await fetch("' + img + '", {',
+'  method: "POST",',
+'  headers: { "Authorization": "Bearer YOUR_API_KEY", "Content-Type": "application/json" },',
+'  body: JSON.stringify({',
+'    model: "nano-banana-3",',
+'    prompt: "' + prompt + '",',
+'    n: 2,',
+'    aspect_ratio: "16:9",',
+'    response_format: "url",',
+'  }),',
+'});',
+'const data = await res.json();',
+'if (!res.ok) throw new Error(data.error?.message || ("HTTP " + res.status));',
+'console.log(data.data.map(item => item.url));'].join('\n')},
+edit: {
+powershell: [
+'# image is a public URL or a data:image/png;base64,... string.',
+'# Use images = @("...", "...") for several inputs; multipart file parts work too.',
+'$headers = @{ Authorization = "Bearer YOUR_API_KEY"; "Content-Type" = "application/json" }',
+'$body = @{',
+'  model = "nano-banana-3"',
+'  prompt = "Keep the fox exactly as it is, turn the sky into a violet aurora"',
+'  image = "YOUR_IMAGE_URL_OR_DATA_URL"',
+'  n = 1',
+'  response_format = "url"',
+'} | ConvertTo-Json -Depth 5',
+'$result = Invoke-RestMethod -Method Post -Uri "' + edit + '" -Headers $headers -Body $body',
+'$result.data | ForEach-Object { $_.url }'].join('\n'),
+curl: [
+'# image is a public URL or a data:image/png;base64,... string.',
+'curl ' + edit + ' \\',
+'  -H "Authorization: Bearer YOUR_API_KEY" \\',
+'  -H "Content-Type: application/json" \\',
+'  -d \'{"model":"nano-banana-3","prompt":"Keep the fox exactly as it is, turn the sky into a violet aurora","image":"YOUR_IMAGE_URL_OR_DATA_URL","n":1,"response_format":"url"}\''].join('\n'),
+python: [
+'# pip install requests',
+'import requests',
+'',
+'r = requests.post(',
+'    "' + edit + '",',
+'    headers={"Authorization": "Bearer YOUR_API_KEY"},',
+'    json={',
+'        "model": "nano-banana-3",',
+'        "prompt": "Keep the fox exactly as it is, turn the sky into a violet aurora",',
+'        "image": "YOUR_IMAGE_URL_OR_DATA_URL",',
+'        "n": 1,',
+'        "response_format": "url",',
+'    },',
+'    timeout=300,',
+')',
+'r.raise_for_status()',
+'print([item["url"] for item in r.json()["data"]])'].join('\n'),
+js: [
+'const res = await fetch("' + edit + '", {',
+'  method: "POST",',
+'  headers: { "Authorization": "Bearer YOUR_API_KEY", "Content-Type": "application/json" },',
+'  body: JSON.stringify({',
+'    model: "nano-banana-3",',
+'    prompt: "Keep the fox exactly as it is, turn the sky into a violet aurora",',
+'    image: "YOUR_IMAGE_URL_OR_DATA_URL",',
+'    n: 1,',
+'    response_format: "url",',
+'  }),',
+'});',
+'const data = await res.json();',
+'if (!res.ok) throw new Error(data.error?.message || ("HTTP " + res.status));',
+'console.log(data.data.map(item => item.url));'].join('\n')},
+video: {
+powershell: [
+'$headers = @{ Authorization = "Bearer YOUR_API_KEY"; "Content-Type" = "application/json" }',
+'$body = @{',
+'  model = "gemini-omni-1.2-flash"',
+'  prompt = "A glass fox trotting through a neon city, rain reflections, slow dolly"',
+'  duration = 8',
+'  aspect_ratio = "16:9"',
+'  audio = $true',
+'} | ConvertTo-Json -Depth 5',
+'$job = Invoke-RestMethod -Method Post -Uri "' + vid + '" -Headers $headers -Body $body',
+'while ($job.status -in @("queued", "running")) {',
+'  Start-Sleep -Seconds 5',
+'  $job = Invoke-RestMethod -Method Get -Uri ("' + origin + '/v1/videos/" + $job.id) -Headers $headers',
+'}',
+'if ($job.status -eq "succeeded") { $job.data[0].url } else { $job.error.message }',
+'',
+'# Prefer one blocking call? Add wait = $true to the body instead of polling.'].join('\n'),
+curl: [
+'# 1. Create the job (202, with an id like vid_...)',
+'curl ' + vid + ' \\',
+'  -H "Authorization: Bearer YOUR_API_KEY" \\',
+'  -H "Content-Type: application/json" \\',
+'  -d \'{"model":"gemini-omni-1.2-flash","prompt":"A glass fox trotting through a neon city, rain reflections, slow dolly","duration":8,"aspect_ratio":"16:9","audio":true}\'',
+'',
+'# 2. Poll every few seconds until status is succeeded or failed',
+'curl ' + origin + '/v1/videos/vid_YOUR_JOB_ID \\',
+'  -H "Authorization: Bearer YOUR_API_KEY"',
+'',
+'# succeeded -> {"status": "succeeded", "data": [{"url": "..."}], "error": null}'].join('\n'),
+python: [
+'# pip install requests',
+'import time',
+'',
+'import requests',
+'',
+'headers = {"Authorization": "Bearer YOUR_API_KEY"}',
+'r = requests.post(',
+'    "' + vid + '",',
+'    headers=headers,',
+'    json={',
+'        "model": "gemini-omni-1.2-flash",',
+'        "prompt": "A glass fox trotting through a neon city, rain reflections, slow dolly",',
+'        "duration": 8,',
+'        "aspect_ratio": "16:9",',
+'        "audio": True,',
+'    },',
+'    timeout=60,',
+')',
+'r.raise_for_status()',
+'job = r.json()',
+'while job["status"] in ("queued", "running"):',
+'    time.sleep(5)',
+'    job = requests.get(',
+'        "' + origin + '/v1/videos/" + job["id"], headers=headers, timeout=60',
+'    ).json()',
+'print(job["data"][0]["url"] if job["status"] == "succeeded" else job["error"])'].join('\n'),
+js: [
+'const headers = { "Authorization": "Bearer YOUR_API_KEY", "Content-Type": "application/json" };',
+'const created = await fetch("' + vid + '", {',
+'  method: "POST",',
+'  headers,',
+'  body: JSON.stringify({',
+'    model: "gemini-omni-1.2-flash",',
+'    prompt: "A glass fox trotting through a neon city, rain reflections, slow dolly",',
+'    duration: 8,',
+'    aspect_ratio: "16:9",',
+'    audio: true,',
+'  }),',
+'});',
+'let job = await created.json();',
+'if (!created.ok) throw new Error(job.error?.message || ("HTTP " + created.status));',
+'while (job.status === "queued" || job.status === "running") {',
+'  await new Promise(resolve => setTimeout(resolve, 5000));',
+'  job = await (await fetch("' + origin + '/v1/videos/" + job.id, { headers })).json();',
+'}',
+'console.log(job.status === "succeeded" ? job.data[0].url : job.error);'].join('\n')}};
+}
+const MEDIA_SNIPPET_NAMES = {image:'create-image', edit:'edit-image', video:'create-video'};
+const MEDIA_SNIPPET_EXTS = {powershell:'.ps1', curl:'.sh', python:'.py', js:'.js'};
+function renderMediaSnippet(){
+  $('mediaSnippet').innerHTML = highlightCode(mediaSnippets()[mediaSnippetCall][mediaSnippetKind]);
+  $('mediaSnippetTitle').textContent =
+    (MEDIA_SNIPPET_NAMES[mediaSnippetCall] || 'media') + (MEDIA_SNIPPET_EXTS[mediaSnippetKind] || '');
+  document.querySelectorAll('[data-media-snip]').forEach(b=>{
+    b.setAttribute('aria-selected', b.dataset.mediaSnip === mediaSnippetKind ? 'true' : 'false');
+  });
+  document.querySelectorAll('[data-media-call]').forEach(b=>{
+    b.setAttribute('aria-selected', b.dataset.mediaCall === mediaSnippetCall ? 'true' : 'false');
+  });
+  $('mediaCopied').textContent = '';
+}
+function showMediaSnippet(kind){ mediaSnippetKind = kind; renderMediaSnippet(); }
+function showMediaCall(call){ mediaSnippetCall = call; renderMediaSnippet(); }
+async function copyMediaSnippet(){
+  try{ await navigator.clipboard.writeText($('mediaSnippet').textContent); $('mediaCopied').textContent = 'Copied.'; }
+  catch(e){ $('mediaCopied').textContent = 'Copy blocked by the browser — select the text instead.'; }
+}
+
+/* sidebar scrollspy */
+if('IntersectionObserver' in window){
+  const links = {};
+  document.querySelectorAll('[data-spy]').forEach(a=>{ links[a.dataset.spy] = a; });
+  const spy = new IntersectionObserver(entries=>{
+    entries.forEach(en=>{
+      if(!en.isIntersecting) return;
+      Object.keys(links).forEach(k=>links[k].classList.toggle('active', k === en.target.id));
+    });
+  }, {rootMargin:'-18% 0px -72% 0px'});
+  Object.keys(links).forEach(id=>{ const s = document.getElementById(id); if(s) spy.observe(s); });
+}
 showSnippet('powershell');
+renderMediaSnippet();
 loadModels();
 loadEndpoints();
 </script>
@@ -6013,102 +11148,726 @@ loadEndpoints();
 
 
 CHAT_HTML = r"""<!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>gemini-web2api — Chat</title>
+<title>Gemweb2api — Chat</title>
 <link rel="manifest" href="/manifest.webmanifest">
-<meta name="theme-color" content="#0f1115">
+<meta name="theme-color" content="#07090f">
+<script>
+/* Apply the stored (or system) theme before first paint — no flash. */
+(function(){
+  var t = null;
+  try{ t = localStorage.getItem('gw2a_theme'); }catch(e){}
+  if(t !== 'light' && t !== 'dark'){
+    t = (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) ? 'light' : 'dark';
+  }
+  document.documentElement.setAttribute('data-theme', t);
+})();
+</script>
 <style>
-:root{--bg:#0f1115;--panel:#171a21;--panel2:#1e222c;--border:#2a2f3a;--text:#e6e9ef;--muted:#9aa3b2;--accent:#4f8cff;--green:#3fb68b;--red:#e5534b}
+:root{
+  --bg:#07090f; --bg2:#0b0e17; --panel:rgba(255,255,255,.035); --panel-solid:#10141f;
+  --panel2:rgba(255,255,255,.06); --border:rgba(255,255,255,.09); --border-strong:rgba(255,255,255,.16);
+  --text:#eef1f8; --muted:#9aa5bb; --faint:#68738c; --accent:#5b8cff; --violet:#9b72f2;
+  --teal:#2dd4bf; --green:#34d399; --red:#fb7185; --amber:#fbbf24;
+  --grad:linear-gradient(135deg,#4f8cff,#9b72f2 55%,#2dd4bf);
+  --shadow:0 18px 50px rgba(0,0,0,.45); --shadow-sm:0 6px 24px rgba(0,0,0,.30);
+  --r:16px; --r-sm:11px; --code-bg:#0a0d16;
+  --sidebar:rgba(10,13,22,.74); --glass:rgba(16,20,31,.78);
+  --user-bg:linear-gradient(135deg,rgba(79,140,255,.22),rgba(155,114,242,.18));
+  --user-border:rgba(120,150,255,.28);
+  --glow-a:rgba(79,140,255,.13); --glow-b:rgba(155,114,242,.11); --glow-c:rgba(45,212,191,.07);
+  --ring:rgba(91,140,255,.22);
+  --ease:cubic-bezier(.2,.7,.3,1);
+}
+[data-theme="light"]{
+  --bg:#f4f6fb; --bg2:#eef1f8; --panel:rgba(255,255,255,.75); --panel-solid:#ffffff;
+  --panel2:rgba(15,23,42,.05); --border:rgba(15,23,42,.10); --border-strong:rgba(15,23,42,.18);
+  --text:#101627; --muted:#55617a; --faint:#8590a8; --accent:#3b6fe0; --violet:#7c4dff;
+  --teal:#0d9488; --green:#059669; --red:#e11d48; --amber:#b45309;
+  --shadow:0 18px 50px rgba(30,41,82,.13); --shadow-sm:0 6px 24px rgba(30,41,82,.09);
+  --code-bg:#0d1220;
+  --sidebar:rgba(255,255,255,.68); --glass:rgba(255,255,255,.86);
+  --user-bg:linear-gradient(135deg,rgba(79,140,255,.16),rgba(155,114,242,.13));
+  --user-border:rgba(91,120,235,.24);
+  --glow-a:rgba(79,140,255,.10); --glow-b:rgba(155,114,242,.08); --glow-c:rgba(45,212,191,.06);
+}
 *{box-sizing:border-box;margin:0;padding:0}
-body{background:var(--bg);color:var(--text);font:14px/1.5 -apple-system,"Segoe UI",Roboto,sans-serif;height:100vh;display:flex;flex-direction:column}
-header{background:var(--panel);border-bottom:1px solid var(--border);padding:12px 16px;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
-header h1{font-size:16px;margin-right:8px}
-header h1 span{color:var(--accent)}
-header a{color:var(--accent);text-decoration:none;font-size:13px}
-header label{color:var(--muted);font-size:12px}
-select,input,textarea{background:var(--panel2);border:1px solid var(--border);color:var(--text);border-radius:8px;padding:8px 10px;font-size:13px}
-select{min-width:200px}
-#apiKey{width:220px}
-button{background:var(--accent);color:#fff;border:none;border-radius:8px;padding:8px 14px;cursor:pointer;font-size:13px}
-button:disabled{opacity:.5;cursor:default}
-button.ghost{background:var(--panel2);color:var(--text);border:1px solid var(--border)}
-#hint{background:rgba(210,153,34,.12);border:1px solid rgba(210,153,34,.5);border-radius:8px;padding:10px 14px;margin:12px 16px 0;font-size:13px;display:none}
-#hint a{color:var(--accent)}
-#messages{flex:1;overflow-y:auto;padding:16px;display:flex;flex-direction:column;gap:12px;max-width:900px;width:100%;margin:0 auto}
-.msg{max-width:85%;padding:10px 14px;border-radius:12px;white-space:pre-wrap;word-break:break-word}
-.msg .role{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.5px;margin-bottom:4px}
-.msg.user{align-self:flex-end;background:#24406b}
-.msg.assistant{align-self:flex-start;background:var(--panel);border:1px solid var(--border)}
-.msg.error{align-self:flex-start;background:rgba(229,83,75,.12);border:1px solid rgba(229,83,75,.5)}
-.msg.streaming{opacity:.85}
-#composer{border-top:1px solid var(--border);padding:12px 16px;display:flex;gap:10px;max-width:900px;width:100%;margin:0 auto}
-#composer textarea{flex:1;resize:none;min-height:44px}
-.empty{color:var(--muted);text-align:center;margin-top:40px}
-body.light{--bg:#f4f6fa;--panel:#ffffff;--panel2:#eef1f6;--border:#d5dbe6;--text:#17202e;--muted:#5b6779}
-body.light .msg.user{background:#d7e5ff}
-#chatTools{padding:8px 16px 0;display:flex;gap:8px;max-width:900px;width:100%;margin:0 auto;flex-wrap:wrap;align-items:center}
-#chatTools details{flex:1 1 100%}
-#chatTools summary{color:var(--muted);cursor:pointer;font-size:13px;padding:4px 0}
-#chatTools textarea{width:100%;margin-top:6px}
-.msg .actions{margin-top:6px;display:flex;gap:6px}
-.msg .actions button{padding:3px 9px;font-size:11px}
-button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,summary:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-@media(max-width:640px){.msg{max-width:96%} select{min-width:140px} #apiKey{width:150px} header{padding:10px}}
+html,body{height:100%}
+body{
+  background:var(--bg); color:var(--text); display:flex; overflow:hidden;
+  font:14px/1.55 "Segoe UI Variable Text","Segoe UI",-apple-system,BlinkMacSystemFont,Roboto,"Helvetica Neue",Arial,sans-serif;
+  -webkit-font-smoothing:antialiased;
+}
+body::before{
+  content:""; position:fixed; inset:0; z-index:0; pointer-events:none;
+  background:
+    radial-gradient(720px 460px at 12% -8%, var(--glow-a), transparent 65%),
+    radial-gradient(680px 440px at 92% -6%, var(--glow-b), transparent 65%),
+    radial-gradient(760px 500px at 55% 112%, var(--glow-c), transparent 65%);
+}
+::selection{background:rgba(155,114,242,.35)}
+*::-webkit-scrollbar{width:9px;height:9px}
+*::-webkit-scrollbar-thumb{background:var(--border-strong);border-radius:99px;border:2px solid transparent;background-clip:content-box}
+*::-webkit-scrollbar-track{background:transparent}
+*{scrollbar-width:thin;scrollbar-color:var(--border-strong) transparent}
+.mono{font-family:"Cascadia Code","Cascadia Mono",ui-monospace,Consolas,"SF Mono",Menlo,monospace}
+.grad-text{background:var(--grad);-webkit-background-clip:text;background-clip:text;color:transparent}
+.label-caps{font-size:11px;letter-spacing:.09em;text-transform:uppercase;color:var(--faint);font-weight:650}
+button{font:inherit;cursor:pointer;color:inherit;background:none;border:none}
+button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,[tabindex]:focus-visible{
+  outline:2px solid var(--accent);outline-offset:2px}
+svg.ic{width:17px;height:17px;flex:none;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.btn-primary{
+  background:var(--grad);color:#fff;border-radius:var(--r-sm);padding:9px 16px;font-weight:600;
+  box-shadow:0 8px 20px rgba(91,108,255,.28);display:inline-flex;align-items:center;gap:8px;
+  transition:filter 180ms var(--ease),transform 180ms var(--ease),opacity 180ms var(--ease)}
+.btn-primary:hover{filter:brightness(1.08)} .btn-primary:active{transform:scale(.98)}
+.ghost{
+  background:var(--panel2);border:1px solid var(--border);color:var(--text);border-radius:var(--r-sm);
+  padding:7px 11px;font-size:12.5px;font-weight:550;display:inline-flex;align-items:center;gap:7px;
+  justify-content:center;text-decoration:none;white-space:nowrap;
+  transition:border-color 180ms var(--ease),background 180ms var(--ease),transform 180ms var(--ease)}
+.ghost:hover{border-color:var(--border-strong)} .ghost:active{transform:scale(.98)}
+.ghost svg.ic{width:14px;height:14px}
+.ghost.danger{color:var(--red);border-color:rgba(251,113,133,.30);background:rgba(251,113,133,.08)}
+.icon-btn{
+  width:36px;height:36px;flex:none;display:inline-flex;align-items:center;justify-content:center;
+  border-radius:11px;color:var(--muted);border:1px solid transparent;
+  transition:background 180ms var(--ease),color 180ms var(--ease),border-color 180ms var(--ease)}
+.icon-btn:hover{background:var(--panel2);color:var(--text);border-color:var(--border)}
+input,select,textarea{
+  background:var(--bg2);border:1px solid var(--border);color:var(--text);border-radius:var(--r-sm);
+  padding:10px 12px;font:inherit;font-size:13.5px;outline:none;min-width:0;
+  transition:border-color 180ms var(--ease),box-shadow 180ms var(--ease)}
+input::placeholder,textarea::placeholder{color:var(--faint)}
+input:focus,select:focus,textarea:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--ring)}
+select{
+  appearance:none;-webkit-appearance:none;padding-right:34px;cursor:pointer;
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%239aa5bb' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat:no-repeat;background-position:right 11px center}
+select option{background:var(--panel-solid);color:var(--text)}
+
+/* ---------- sidebar ---------- */
+#sidebar{
+  width:248px;flex:none;z-index:40;display:flex;flex-direction:column;min-height:0;
+  background:var(--sidebar);border-right:1px solid var(--border);
+  backdrop-filter:blur(20px) saturate(1.3);-webkit-backdrop-filter:blur(20px) saturate(1.3)}
+.side-top{padding:18px 16px 12px;display:flex;flex-direction:column;gap:14px}
+.logo-row{display:flex;align-items:center;gap:11px;padding:2px 4px}
+.logo-tile{
+  width:36px;height:36px;flex:none;border-radius:11px;display:grid;place-items:center;
+  background:var(--panel2);border:1px solid var(--border-strong);box-shadow:var(--shadow-sm)}
+.logo-tile svg{width:21px;height:21px}
+.wordmark{font-size:16.5px;font-weight:730;letter-spacing:-.02em;line-height:1.1}
+.logo-sub{font-size:11px;color:var(--faint);margin-top:1px}
+#newChatBtn{width:100%;justify-content:center;padding:11px 16px;border-radius:13px;font-size:13.5px}
+.search-wrap{position:relative}
+.search-wrap svg.ic{position:absolute;left:11px;top:50%;transform:translateY(-50%);width:15px;height:15px;color:var(--faint);pointer-events:none}
+#chatSearch{width:100%;padding:9px 44px 9px 34px;border-radius:12px;background:var(--panel2);font-size:13px}
+.search-wrap kbd{
+  position:absolute;right:9px;top:50%;transform:translateY(-50%);font:10.5px/1 inherit;color:var(--faint);
+  border:1px solid var(--border);border-radius:6px;padding:3px 5px;background:var(--panel)}
+#convList{flex:1;overflow-y:auto;padding:4px 10px 10px;min-height:90px}
+.conv-group{padding:12px 8px 5px}
+.conv{
+  position:relative;display:flex;align-items:center;gap:6px;padding:8px 8px 8px 12px;border-radius:10px;
+  cursor:pointer;color:var(--muted);transition:background 160ms var(--ease),color 160ms var(--ease)}
+.conv:hover{background:var(--panel2);color:var(--text)}
+.conv.active{
+  color:var(--text);
+  background:linear-gradient(90deg,rgba(79,140,255,.16),rgba(155,114,242,.10) 70%,rgba(45,212,191,.06))}
+.conv.active::before{
+  content:"";position:absolute;left:0;top:9px;bottom:9px;width:3px;border-radius:99px;background:var(--grad)}
+.conv-main{flex:1;min-width:0}
+.conv-title{font-size:13.5px;font-weight:550;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.conv-meta{font-size:11px;color:var(--faint);margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.conv-del{
+  width:27px;height:27px;flex:none;display:grid;place-items:center;border-radius:8px;color:var(--faint);
+  opacity:0;transition:opacity 160ms var(--ease),background 160ms var(--ease),color 160ms var(--ease)}
+.conv:hover .conv-del,.conv:focus-within .conv-del{opacity:1}
+.conv-del:hover{background:rgba(251,113,133,.14);color:var(--red)}
+.conv-del svg.ic{width:14px;height:14px}
+.conv-empty{color:var(--faint);font-size:12.5px;text-align:center;padding:22px 14px;line-height:1.6}
+#chatTools{padding:10px 14px 12px;border-top:1px solid var(--border)}
+#chatTools .label-caps{display:block;padding:0 2px 8px}
+.tools-grid{display:grid;grid-template-columns:1fr 1fr;gap:7px}
+.tools-grid .ghost{padding:7px 8px;font-size:12px}
+.side-foot{padding:12px 14px 14px;border-top:1px solid var(--border);display:flex;flex-direction:column;gap:9px}
+.key-row{position:relative}
+#apiKey{width:100%;padding:9px 36px 9px 11px;font-size:12.5px;background:var(--panel2)}
+#keyEye{position:absolute;right:3px;top:50%;transform:translateY(-50%);width:30px;height:30px}
+#keyEye svg.ic{width:15px;height:15px}
+.key-note{font-size:11px;color:var(--faint);padding:0 2px}
+.side-nav{display:flex;gap:7px}
+.side-nav a,.side-nav button{flex:1}
+#themeBtn .ic-sun,#themeBtn .ic-moon{width:14px;height:14px}
+[data-theme="dark"] #themeBtn .ic-moon{display:none}
+[data-theme="light"] #themeBtn .ic-sun{display:none}
+#backdrop{position:fixed;inset:0;z-index:35;background:rgba(4,6,12,.55);backdrop-filter:blur(3px);
+  opacity:0;pointer-events:none;transition:opacity 200ms var(--ease)}
+
+/* ---------- main / top bar ---------- */
+main{flex:1;min-width:0;display:flex;flex-direction:column;position:relative;z-index:1}
+#topbar{
+  display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:12px 20px;
+  border-bottom:1px solid var(--border);background:var(--panel);
+  backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);position:relative;z-index:20}
+#menuBtn{display:none}
+.model-wrap{display:flex;align-items:center;gap:9px;min-width:0}
+.model-spark{width:19px;height:19px;flex:none}
+#modelSelect{
+  font-size:14px;font-weight:650;letter-spacing:-.01em;padding:8px 34px 8px 12px;border-radius:12px;
+  background-color:var(--panel2);max-width:250px}
+.base-chip{
+  display:none;align-items:center;gap:4px;max-width:330px;padding:4px 4px 4px 12px;border-radius:999px;
+  background:var(--panel2);border:1px solid var(--border);color:var(--muted)}
+.base-chip.show{display:inline-flex}
+#modelBase{font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.base-chip .icon-btn{width:27px;height:27px;border-radius:999px}
+.base-chip .icon-btn svg.ic{width:13px;height:13px}
+.top-spacer{flex:1}
+.token-pill{
+  display:none;align-items:center;gap:9px;padding:6px 12px;border-radius:999px;
+  background:var(--panel2);border:1px solid var(--border);color:var(--muted);font-size:11.5px;
+  font-variant-numeric:tabular-nums;white-space:nowrap}
+.token-pill.show{display:inline-flex}
+.token-track{width:54px;height:4px;border-radius:99px;background:var(--border);overflow:hidden;flex:none}
+#tokenFill{height:100%;width:0;border-radius:99px;background:var(--grad);transition:width 300ms var(--ease)}
+#systemBtn{position:relative;padding:8px 13px;border-radius:12px;font-size:13px}
+#systemDot{width:7px;height:7px;border-radius:99px;background:var(--grad);display:none;flex:none}
+#systemPanel{
+  position:absolute;top:calc(100% + 10px);right:18px;width:min(430px,calc(100vw - 32px));z-index:30;
+  background:var(--glass);border:1px solid var(--border-strong);border-radius:20px;box-shadow:var(--shadow);
+  backdrop-filter:blur(22px) saturate(1.3);-webkit-backdrop-filter:blur(22px) saturate(1.3);
+  padding:18px;display:none}
+#systemPanel.open{display:block;animation:pop 200ms var(--ease)}
+@keyframes pop{from{opacity:0;transform:translateY(-6px) scale(.985)}to{opacity:1;transform:none}}
+#systemPanel h2{font-size:14.5px;font-weight:700;letter-spacing:-.02em;display:flex;align-items:center;gap:8px}
+#systemPanel .panel-sub{color:var(--muted);font-size:12.5px;margin:3px 0 14px}
+.panel-row{display:flex;gap:7px;flex-wrap:wrap;align-items:center;margin-bottom:12px}
+#presetSelect{flex:1;min-width:150px;padding:8px 34px 8px 11px;font-size:13px}
+#systemPrompt{width:100%;resize:vertical;min-height:84px;line-height:1.55;margin-top:6px}
+.shortcut-note{color:var(--faint);font-size:11.5px;line-height:1.7;margin-top:12px}
+.shortcut-note kbd{border:1px solid var(--border);border-bottom-width:2px;border-radius:5px;padding:0 5px;
+  background:var(--panel2);color:var(--muted);font:10.5px/1.6 inherit}
+#hint{
+  display:none;width:min(780px,calc(100% - 48px));margin:16px auto 0;padding:13px 16px;border-radius:var(--r);
+  background:linear-gradient(135deg,rgba(251,191,36,.10),rgba(155,114,242,.07));
+  border:1px solid rgba(251,191,36,.32);font-size:13px;color:var(--text);
+  align-items:flex-start;gap:11px;line-height:1.6}
+#hint.show{display:flex}
+#hint svg.ic{color:var(--amber);margin-top:2px}
+#hint a{color:var(--accent);font-weight:600;text-decoration:none}
+#hint a:hover{text-decoration:underline}
+
+/* ---------- messages ---------- */
+#messages{flex:1;overflow-y:auto;padding:30px 24px 18px;display:flex;flex-direction:column;gap:30px;scroll-behavior:auto}
+#messages>*{width:100%;max-width:780px;margin:0 auto;flex:none}
+.msg{animation:rise 220ms var(--ease)}
+@keyframes rise{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+.msg.user{display:flex;flex-direction:column;align-items:flex-end}
+.user-bubble{
+  max-width:78%;padding:12px 17px;border-radius:20px 20px 6px 20px;
+  background:var(--user-bg);border:1px solid var(--user-border);
+  font-size:15px;line-height:1.65;white-space:pre-wrap;word-break:break-word;box-shadow:var(--shadow-sm)}
+.attach-tag{
+  display:inline-flex;align-items:center;gap:6px;margin-top:9px;padding:4px 10px;border-radius:999px;
+  background:var(--panel2);border:1px solid var(--border-strong);font-size:11.5px;color:var(--muted);
+  white-space:normal;word-break:break-all}
+.attach-tag svg.ic{width:12px;height:12px}
+.msg.assistant{display:flex;gap:14px;align-items:flex-start}
+.avatar{
+  width:30px;height:30px;flex:none;border-radius:10px;display:grid;place-items:center;margin-top:1px;
+  background:var(--panel2);border:1px solid var(--border)}
+.avatar svg{width:17px;height:17px}
+.msg-body{flex:1;min-width:0}
+.msg .actions{display:flex;gap:3px;margin-top:8px;opacity:0;transition:opacity 160ms var(--ease)}
+.msg:hover .actions,.msg:focus-within .actions{opacity:1}
+@media(hover:none){.msg .actions{opacity:.75}}
+.msg .actions button{
+  display:inline-flex;align-items:center;gap:6px;padding:5px 9px;border-radius:8px;
+  color:var(--faint);font-size:11.5px;font-weight:550;transition:background 160ms var(--ease),color 160ms var(--ease)}
+.msg .actions button:hover{background:var(--panel2);color:var(--text)}
+.msg .actions svg.ic{width:13px;height:13px}
+.msg.error{
+  display:flex;gap:12px;align-items:flex-start;padding:14px 16px;border-radius:var(--r);
+  background:rgba(251,113,133,.08);border:1px solid rgba(251,113,133,.32);font-size:13.5px;line-height:1.6}
+.msg.error svg.ic{color:var(--red);margin-top:2px}
+.msg.error .err-title{font-weight:700;color:var(--red);font-size:12px;letter-spacing:.06em;text-transform:uppercase;margin-bottom:2px}
+.empty{color:var(--muted);text-align:center;padding:48px 20px;font-size:14px}
+
+/* markdown */
+.md{font-size:15px;line-height:1.68;word-break:break-word}
+.md>*+*{margin-top:14px}
+.md h1,.md h2,.md h3,.md h4,.md h5,.md h6{letter-spacing:-.02em;line-height:1.3;font-weight:720}
+.md h1{font-size:23px}.md h2{font-size:19.5px}.md h3{font-size:16.5px}.md h4,.md h5,.md h6{font-size:15px}
+.md>*+h1,.md>*+h2,.md>*+h3{margin-top:26px}
+.md ul,.md ol{padding-left:24px;display:flex;flex-direction:column;gap:6px}
+.md li::marker{color:var(--violet);font-weight:650}
+.md a{color:var(--accent);text-decoration:none;border-bottom:1px solid rgba(91,140,255,.35)}
+.md a:hover{border-bottom-color:var(--accent)}
+.md strong{font-weight:700}
+.md hr{border:none;height:1px;background:linear-gradient(90deg,transparent,var(--border-strong),transparent)}
+.md blockquote{
+  padding:4px 0 4px 16px;color:var(--muted);border-left:3px solid transparent;
+  border-image:var(--grad) 1}
+.md code.inline{
+  font-family:"Cascadia Code","Cascadia Mono",ui-monospace,Consolas,Menlo,monospace;font-size:12.8px;
+  background:rgba(155,114,242,.13);border:1px solid rgba(155,114,242,.22);color:var(--text);
+  padding:1.5px 6px;border-radius:7px;word-break:break-all}
+.table-scroll{overflow-x:auto;border:1px solid var(--border);border-radius:var(--r-sm);background:var(--panel)}
+.md table{border-collapse:collapse;width:100%;font-size:13px;font-variant-numeric:tabular-nums}
+.md th{font-size:11px;letter-spacing:.09em;text-transform:uppercase;color:var(--faint);font-weight:650;
+  text-align:left;padding:11px 14px;border-bottom:1px solid var(--border-strong);white-space:nowrap}
+.md td{padding:10px 14px;border-bottom:1px solid var(--border);vertical-align:top}
+.md tr:last-child td{border-bottom:none}
+.md tbody tr:hover{background:var(--panel2)}
+.codeblock{border-radius:14px;overflow:hidden;border:1px solid rgba(255,255,255,.10);background:var(--code-bg);box-shadow:var(--shadow-sm)}
+.code-head{
+  display:flex;align-items:center;justify-content:space-between;padding:7px 8px 7px 15px;
+  background:rgba(255,255,255,.045);border-bottom:1px solid rgba(255,255,255,.08)}
+.code-lang{font-size:11px;letter-spacing:.09em;text-transform:uppercase;color:#8b96b5;font-weight:650;
+  display:inline-flex;align-items:center;gap:8px}
+.code-lang::before{content:"";width:7px;height:7px;border-radius:99px;background:var(--grad)}
+.code-copy{display:inline-flex;align-items:center;gap:6px;color:#9aa5bb;font-size:11.5px;font-weight:550;
+  padding:5px 9px;border-radius:8px;transition:background 160ms var(--ease),color 160ms var(--ease)}
+.code-copy:hover{background:rgba(255,255,255,.08);color:#eef1f8}
+.code-copy svg.ic{width:13px;height:13px}
+.codeblock pre{overflow-x:auto;padding:15px 17px}
+.codeblock code{
+  font-family:"Cascadia Code","Cascadia Mono",ui-monospace,Consolas,"SF Mono",Menlo,monospace;
+  font-size:13px;line-height:1.65;color:#d7e0f5;white-space:pre}
+
+/* streaming */
+.typing{display:flex;align-items:center;gap:11px;padding:6px 0;color:var(--muted);font-size:13px}
+.typing .spark-spin{width:19px;height:19px;animation:sparkPulse 1.3s var(--ease) infinite}
+@keyframes sparkPulse{0%,100%{transform:scale(.82) rotate(0deg);opacity:.55}50%{transform:scale(1.08) rotate(22deg);opacity:1}}
+.dots{display:inline-flex;gap:4px}
+.dots i{width:6px;height:6px;border-radius:99px;background:var(--grad);animation:dotBounce 1.2s var(--ease) infinite}
+.dots i:nth-child(2){animation-delay:.15s}.dots i:nth-child(3){animation-delay:.3s}
+@keyframes dotBounce{0%,60%,100%{transform:translateY(0);opacity:.45}30%{transform:translateY(-4px);opacity:1}}
+.stream-cursor{
+  display:inline-block;width:8px;height:17px;margin-left:4px;vertical-align:-3px;border-radius:3px;
+  background:var(--grad);animation:blink 900ms steps(1) infinite}
+@keyframes blink{0%,55%{opacity:1}56%,100%{opacity:0}}
+
+/* ---------- welcome ---------- */
+.welcome{padding:5vh 0 10px;animation:rise 300ms var(--ease)}
+.welcome-spark{width:58px;height:58px;margin-bottom:22px;filter:drop-shadow(0 10px 26px rgba(124,110,246,.45))}
+.welcome h2{font-size:clamp(30px,4.6vw,42px);line-height:1.12;letter-spacing:-.035em;font-weight:740}
+.welcome .lede{color:var(--muted);font-size:15px;margin-top:12px;max-width:560px;line-height:1.65}
+.model-hint{
+  display:inline-flex;align-items:center;gap:8px;margin-top:16px;padding:5px 12px 5px 9px;border-radius:999px;
+  background:var(--panel2);border:1px solid var(--border);color:var(--muted);font-size:12px}
+.model-hint .dot{width:7px;height:7px;border-radius:99px;background:var(--green);box-shadow:0 0 0 3px rgba(52,211,153,.18)}
+.model-hint b{color:var(--text);font-weight:650}
+.suggestions{display:grid;grid-template-columns:repeat(3,1fr);gap:11px;margin-top:34px}
+.suggestion{
+  text-align:left;padding:16px;border-radius:var(--r);background:var(--panel);border:1px solid var(--border);
+  backdrop-filter:blur(10px);display:flex;flex-direction:column;gap:9px;min-height:118px;
+  transition:border-color 180ms var(--ease),transform 180ms var(--ease),background 180ms var(--ease)}
+.suggestion:hover{border-color:var(--border-strong);transform:translateY(-2px);background:var(--panel2)}
+.suggestion:active{transform:scale(.99)}
+.sug-ic{width:32px;height:32px;border-radius:10px;display:grid;place-items:center;flex:none}
+.sug-ic svg.ic{width:16px;height:16px}
+.sug-ic.blue{background:rgba(79,140,255,.14);color:var(--accent);border:1px solid rgba(79,140,255,.26)}
+.sug-ic.violet{background:rgba(155,114,242,.14);color:var(--violet);border:1px solid rgba(155,114,242,.28)}
+.sug-ic.teal{background:rgba(45,212,191,.12);color:var(--teal);border:1px solid rgba(45,212,191,.26)}
+.sug-title{font-size:13.5px;font-weight:680;letter-spacing:-.01em}
+.sug-text{font-size:12.5px;color:var(--muted);line-height:1.55}
+
+/* ---------- composer ---------- */
+#composerWrap{padding:6px 24px 14px;position:relative;z-index:10}
+.composer-inner{max-width:780px;margin:0 auto}
+#attachRow{margin-bottom:0}
+#attachChip.show{margin-bottom:9px}
+#attachChip{
+  display:none;align-items:center;gap:11px;padding:8px 8px 8px 9px;border-radius:14px;max-width:100%;
+  background:var(--glass);border:1px solid var(--border-strong);box-shadow:var(--shadow-sm);
+  backdrop-filter:blur(16px);animation:rise 200ms var(--ease)}
+#attachChip.show{display:inline-flex}
+#attachThumb{width:38px;height:38px;flex:none;border-radius:10px;display:grid;place-items:center;overflow:hidden;
+  background:linear-gradient(135deg,rgba(79,140,255,.16),rgba(155,114,242,.16));color:var(--violet);
+  border:1px solid var(--border)}
+#attachThumb img{width:100%;height:100%;object-fit:cover;display:block}
+#attachName{font-size:12.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:420px}
+.attach-kind{font-size:11px;color:var(--faint)}
+#attachRemove{width:28px;height:28px;border-radius:9px}
+#urlPanel{
+  display:none;gap:8px;align-items:center;padding:9px;border-radius:16px;margin-bottom:9px;
+  background:var(--glass);border:1px solid var(--border-strong);box-shadow:var(--shadow-sm);backdrop-filter:blur(16px)}
+#urlPanel.open{display:flex;animation:rise 200ms var(--ease)}
+#urlPanel svg.ic{color:var(--faint);margin-left:6px}
+#attachUrl{flex:1;background:var(--panel2);font-size:13px}
+#composer{
+  background:var(--glass);border:1px solid var(--border-strong);border-radius:26px;box-shadow:var(--shadow);
+  backdrop-filter:blur(22px) saturate(1.3);-webkit-backdrop-filter:blur(22px) saturate(1.3);
+  padding:10px 10px 8px;transition:border-color 200ms var(--ease),box-shadow 200ms var(--ease)}
+#composer:focus-within{
+  border-color:rgba(110,140,255,.55);
+  box-shadow:var(--shadow),0 0 0 3px var(--ring),0 12px 44px rgba(99,102,241,.16)}
+#input{
+  width:100%;border:none;background:transparent;resize:none;padding:8px 10px 4px;
+  font-size:15px;line-height:1.6;max-height:208px;overflow-y:auto;box-shadow:none}
+#input:focus{box-shadow:none;border:none}
+.composer-bar{display:flex;align-items:center;gap:4px;padding-top:4px}
+.composer-bar .icon-btn{border-radius:999px;width:37px;height:37px}
+.composer-bar .icon-btn.on{background:linear-gradient(135deg,rgba(79,140,255,.18),rgba(155,114,242,.16));color:var(--text);border-color:var(--border-strong)}
+.attach-hint{font-size:11.5px;color:var(--faint);margin-left:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#sendBtn{
+  margin-left:auto;width:39px;height:39px;flex:none;border-radius:999px;background:var(--grad);color:#fff;
+  display:grid;place-items:center;box-shadow:0 8px 20px rgba(91,108,255,.35);
+  transition:filter 180ms var(--ease),transform 180ms var(--ease),opacity 180ms var(--ease),background 180ms var(--ease)}
+#sendBtn svg.ic{width:18px;height:18px;stroke-width:2.2}
+#sendBtn:hover:not(:disabled){filter:brightness(1.1);transform:translateY(-1px)}
+#sendBtn:active:not(:disabled){transform:scale(.94)}
+#sendBtn:disabled{background:var(--panel2);color:var(--faint);box-shadow:none;cursor:default;border:1px solid var(--border)}
+.composer-note{text-align:center;color:var(--faint);font-size:11.5px;margin-top:10px;line-height:1.6}
+.composer-note kbd{border:1px solid var(--border);border-bottom-width:2px;border-radius:5px;padding:0 5px;
+  background:var(--panel2);color:var(--muted);font:10.5px/1.6 inherit}
+#toast{
+  position:fixed;right:20px;bottom:20px;z-index:60;display:flex;align-items:center;gap:9px;
+  padding:11px 15px;border-radius:13px;background:var(--glass);border:1px solid var(--border-strong);
+  box-shadow:var(--shadow);backdrop-filter:blur(18px);font-size:13px;font-weight:550;
+  opacity:0;transform:translateY(8px);pointer-events:none;transition:opacity 200ms var(--ease),transform 200ms var(--ease)}
+#toast.show{opacity:1;transform:none}
+#toast svg.ic{color:var(--green);width:15px;height:15px}
+
+/* ---------- modes, media, plan ---------- */
+#planPill{display:none;align-items:center;gap:7px;width:fit-content;padding:4px 11px 4px 8px;border-radius:999px;
+  font-size:11.5px;font-weight:650;background:var(--panel2);border:1px solid var(--border);color:var(--muted)}
+#planPill.show{display:inline-flex}
+#planPill svg{width:13px;height:13px}
+#planPill.paid{background:linear-gradient(135deg,rgba(79,140,255,.20),rgba(155,114,242,.18) 60%,rgba(45,212,191,.14));
+  border-color:rgba(140,130,250,.42);color:var(--text)}
+#modeBar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px}
+.segmented{display:inline-flex;gap:3px;padding:4px;border-radius:999px;background:var(--glass);
+  border:1px solid var(--border-strong);box-shadow:var(--shadow-sm);backdrop-filter:blur(16px)}
+.segmented button{display:inline-flex;align-items:center;gap:7px;padding:7px 14px;border-radius:999px;
+  font-size:12.5px;font-weight:620;color:var(--muted);white-space:nowrap;
+  transition:background 180ms var(--ease),color 180ms var(--ease),box-shadow 180ms var(--ease)}
+.segmented button svg.ic{width:15px;height:15px}
+.segmented button:hover{color:var(--text)}
+.segmented button[aria-pressed="true"]{background:var(--grad);color:#fff;box-shadow:0 6px 16px rgba(91,108,255,.32)}
+#modeNote{font-size:11.5px;color:var(--faint);min-width:0}
+body[data-mode="image"] #systemBtn,body[data-mode="video"] #systemBtn{display:none}
+#mediaOptions{display:none;margin-bottom:10px;padding:14px 16px;border-radius:18px;background:var(--glass);
+  border:1px solid var(--border);box-shadow:var(--shadow-sm);backdrop-filter:blur(18px)}
+#mediaOptions.show{display:block;animation:rise 200ms var(--ease)}
+.opt-row{display:flex;flex-wrap:wrap;gap:14px 20px;align-items:flex-end}
+.opt-group{display:flex;flex-direction:column;gap:7px}
+.opt-group>.label-caps{font-size:10.5px}
+.chip-row{display:flex;gap:6px;flex-wrap:wrap}
+.aspect-chip{display:flex;flex-direction:column;align-items:center;gap:5px;padding:7px 9px 5px;border-radius:11px;
+  border:1px solid var(--border);background:var(--panel2);color:var(--muted);font-size:10.5px;font-weight:620;
+  font-variant-numeric:tabular-nums;transition:border-color 160ms var(--ease),color 160ms var(--ease),background 160ms var(--ease)}
+.aspect-chip:hover{color:var(--text);border-color:var(--border-strong)}
+.aspect-chip .rect{border:1.8px solid currentColor;border-radius:3.5px;display:block}
+.aspect-chip[aria-pressed="true"]{color:var(--text);border-color:rgba(130,135,250,.65);
+  background:linear-gradient(135deg,rgba(79,140,255,.18),rgba(155,114,242,.15))}
+.pill-chip{padding:7px 12px;border-radius:999px;border:1px solid var(--border);background:var(--panel2);
+  color:var(--muted);font-size:12px;font-weight:620;font-variant-numeric:tabular-nums;
+  transition:border-color 160ms var(--ease),color 160ms var(--ease),background 160ms var(--ease)}
+.pill-chip:hover{color:var(--text)}
+.pill-chip[aria-pressed="true"]{color:var(--text);border-color:rgba(130,135,250,.65);
+  background:linear-gradient(135deg,rgba(79,140,255,.18),rgba(155,114,242,.15))}
+.opt-select{padding:8px 32px 8px 11px;font-size:12.5px;border-radius:11px;background-color:var(--panel2)}
+.switch-row{display:inline-flex;align-items:center;gap:9px;cursor:pointer;font-size:12.5px;font-weight:580;color:var(--muted);padding:6px 0}
+.switch-row:hover{color:var(--text)}
+.switch{position:relative;width:36px;height:20px;flex:none}
+.switch input{position:absolute;opacity:0;width:100%;height:100%;margin:0;cursor:pointer}
+.switch .track{position:absolute;inset:0;border-radius:999px;background:var(--border-strong);transition:background 180ms var(--ease);pointer-events:none}
+.switch .track::after{content:"";position:absolute;top:2.5px;left:3px;width:15px;height:15px;border-radius:99px;
+  background:#fff;box-shadow:0 2px 6px rgba(0,0,0,.30);transition:transform 180ms var(--ease)}
+.switch input:checked+.track{background:var(--grad)}
+.switch input:checked+.track::after{transform:translateX(15px)}
+.switch input:focus-visible+.track{outline:2px solid var(--accent);outline-offset:2px}
+.switch input:disabled+.track{opacity:.4}
+.opt-note{font-size:11.5px;color:var(--faint);line-height:1.65;margin-top:11px}
+.opt-note b{color:var(--muted);font-weight:650}
+.opt-note .plan-note{color:var(--violet);font-weight:620}
+#mediaLocked{display:none;padding:26px 28px;border-radius:22px;background:var(--glass);border:1px solid var(--border-strong);
+  box-shadow:var(--shadow);backdrop-filter:blur(20px);text-align:left}
+#mediaLocked.show{display:block;animation:rise 220ms var(--ease)}
+.locked-ic{width:46px;height:46px;border-radius:14px;display:grid;place-items:center;margin-bottom:14px;
+  background:linear-gradient(135deg,rgba(79,140,255,.16),rgba(155,114,242,.16));border:1px solid var(--border-strong);color:var(--violet)}
+.locked-ic svg.ic{width:20px;height:20px}
+#mediaLocked h2{font-size:18px;letter-spacing:-.02em;font-weight:720}
+#mediaLocked p{color:var(--muted);font-size:13.5px;line-height:1.7;margin:8px 0 16px;max-width:560px}
+.locked-actions{display:flex;gap:8px;flex-wrap:wrap}
+.gallery{display:grid;grid-template-columns:1fr;gap:12px;margin-top:4px}
+.gallery.multi{grid-template-columns:1fr 1fr}
+.media-card{border-radius:18px;overflow:hidden;border:1px solid var(--border-strong);background:var(--panel-solid);box-shadow:var(--shadow-sm)}
+.media-card img{display:block;width:100%;height:auto;max-height:560px;object-fit:contain;background:
+  repeating-conic-gradient(rgba(140,150,180,.10) 0% 25%,transparent 0% 50%) 0 0/18px 18px}
+.media-card video{display:block;width:100%;max-height:560px;background:#000}
+.media-bar{display:flex;align-items:center;gap:3px;flex-wrap:wrap;padding:7px 9px;border-top:1px solid var(--border)}
+.media-bar button{display:inline-flex;align-items:center;gap:6px;padding:6px 10px;border-radius:9px;
+  color:var(--muted);font-size:12px;font-weight:580;transition:background 160ms var(--ease),color 160ms var(--ease)}
+.media-bar button:hover{background:var(--panel2);color:var(--text)}
+.media-bar svg.ic{width:14px;height:14px}
+.media-meta{font-size:11.5px;color:var(--faint);margin-top:9px;line-height:1.6}
+.fallback-note{display:flex;gap:10px;align-items:flex-start;padding:11px 14px;border-radius:13px;margin-bottom:12px;
+  background:linear-gradient(135deg,rgba(251,191,36,.10),rgba(155,114,242,.08));
+  border:1px solid rgba(251,191,36,.30);font-size:12.5px;line-height:1.65;color:var(--text)}
+.fallback-note svg.ic{color:var(--amber);margin-top:2px;width:15px;height:15px}
+.shimmer{border-radius:18px;border:1px solid var(--border);position:relative;overflow:hidden;
+  background:linear-gradient(135deg,rgba(79,140,255,.10),rgba(155,114,242,.10) 55%,rgba(45,212,191,.08));
+  display:grid;place-items:center;min-height:180px}
+.shimmer::after{content:"";position:absolute;inset:0;
+  background:linear-gradient(105deg,transparent 35%,rgba(255,255,255,.13) 50%,transparent 65%);
+  background-size:220% 100%;animation:shimmerSweep 1.6s var(--ease) infinite}
+@keyframes shimmerSweep{from{background-position:130% 0}to{background-position:-90% 0}}
+.shimmer .spark-spin{width:34px;height:34px;animation:sparkPulse 1.3s var(--ease) infinite}
+.job-card{border-radius:18px;border:1px solid var(--border-strong);background:var(--glass);box-shadow:var(--shadow-sm);
+  padding:18px 20px;overflow:hidden;position:relative}
+.job-card::before{content:"";position:absolute;inset:0;pointer-events:none;
+  background:linear-gradient(115deg,rgba(79,140,255,.12),rgba(155,114,242,.12) 45%,rgba(45,212,191,.10) 70%,rgba(79,140,255,.12));
+  background-size:240% 240%;animation:jobFlow 5s var(--ease) infinite}
+@keyframes jobFlow{0%,100%{background-position:0% 40%}50%{background-position:100% 60%}}
+.job-card>*{position:relative}
+.job-head{display:flex;align-items:center;gap:12px}
+.job-head .spark-spin{width:24px;height:24px;animation:sparkPulse 1.3s var(--ease) infinite}
+.job-title{font-size:14.5px;font-weight:700;letter-spacing:-.01em}
+.job-sub{font-size:12px;color:var(--muted);margin-top:1px;font-variant-numeric:tabular-nums}
+.job-status{margin-left:auto;padding:4px 11px;border-radius:999px;font-size:11px;font-weight:700;letter-spacing:.05em;
+  text-transform:uppercase;background:rgba(155,114,242,.16);border:1px solid rgba(155,114,242,.36);color:var(--text);white-space:nowrap}
+.job-track{height:5px;border-radius:99px;background:var(--border);overflow:hidden;margin-top:15px}
+.job-track i{display:block;height:100%;width:38%;border-radius:99px;background:var(--grad);animation:jobSlide 1.8s var(--ease) infinite}
+@keyframes jobSlide{0%{transform:translateX(-110%)}100%{transform:translateX(285%)}}
+.job-prompt{color:var(--muted);font-size:12.5px;line-height:1.65;margin-top:12px}
+.req-tag{display:inline-flex;align-items:center;gap:6px;margin-bottom:7px;padding:3px 10px;border-radius:999px;
+  background:linear-gradient(135deg,rgba(79,140,255,.16),rgba(155,114,242,.14));
+  border:1px solid rgba(130,135,250,.35);font-size:11px;font-weight:650;color:var(--text)}
+.req-tag svg.ic{width:12px;height:12px}
+
+@media(max-width:1120px){ .base-chip{max-width:220px} .attach-hint{display:none} }
+@media(max-width:860px){
+  #sidebar{position:fixed;top:0;bottom:0;left:0;width:278px;transform:translateX(-104%);
+    transition:transform 240ms var(--ease);box-shadow:var(--shadow)}
+  body.nav-open #sidebar{transform:none}
+  body.nav-open #backdrop{opacity:1;pointer-events:auto}
+  #menuBtn{display:inline-flex}
+  .suggestions{grid-template-columns:1fr 1fr}
+}
+@media(max-width:640px){
+  #topbar{padding:10px 12px;gap:8px}
+  #modelSelect{max-width:172px;font-size:13px}
+  .model-spark{display:none}
+  .base-chip{order:5;max-width:100%}
+  .token-pill{order:6}
+  #systemBtn .sys-label{display:none}
+  #messages{padding:20px 15px 12px;gap:24px}
+  .user-bubble{max-width:92%}
+  .msg.assistant{gap:10px}
+  .avatar{width:26px;height:26px;border-radius:8px}
+  .welcome{padding-top:3vh}
+  .suggestions{grid-template-columns:1fr;gap:9px;margin-top:26px}
+  .suggestion{min-height:0;flex-direction:row;align-items:flex-start;padding:14px}
+  #composerWrap{padding:4px 12px 10px}
+  .composer-note .wide-only{display:none}
+  #hint{width:calc(100% - 24px)}
+  #attachName{max-width:200px}
+  .segmented{width:100%}
+  .segmented button{flex:1;justify-content:center;padding:8px 6px;font-size:12px}
+  #modeNote{display:none}
+  .gallery.multi{grid-template-columns:1fr}
+  #mediaOptions{padding:12px 13px}
+  .opt-row{gap:12px 16px}
+  .job-status{display:none}
+}
+@media(prefers-reduced-motion:reduce){
+  *,*::before,*::after{animation-duration:.001ms!important;animation-iteration-count:1!important;transition-duration:.001ms!important}
+}
 </style>
 </head>
-<body>
-<header>
-  <h1>gemini-<span>web2api</span> chat</h1>
-  <a href="/dashboard">Dashboard</a>
-  <label for="modelSelect">Model</label>
-  <select id="modelSelect"><option value="gemini-4-neon">gemini-4-neon</option></select>
-  <label for="apiKey">API key</label>
-  <input id="apiKey" type="password" placeholder="gw2a-… (optional if auth is off)" autocomplete="off">
-  <button class="ghost" onclick="clearChat()">Clear / New chat</button>
-  <a href="/docs">API docs</a>
-  <button class="ghost" id="themeBtn" onclick="toggleTheme()" aria-label="Toggle light or dark theme">Light</button>
-</header>
-<div id="hint">No API key set. If this server has API keys configured, create one on the
-<a href="/dashboard">dashboard under API Keys</a>, paste it above, and it will be saved in this browser.</div>
-<div id="modelBase" class="mono" style="padding:8px 16px 0;color:var(--muted);font-size:12px"></div>
-<div id="chatTools">
-  <input id="chatSearch" type="search" placeholder="Search this conversation… (Ctrl+/)" aria-label="Search this conversation" style="flex:1;min-width:170px">
-  <button class="ghost" onclick="regenerate()" title="Drop the last reply and ask again">Regenerate</button>
-  <button class="ghost" onclick="editLast()" title="Put your last message back in the box">Edit last</button>
-  <button class="ghost" onclick="exportChat()">Export JSON</button>
-  <label class="ghost" style="border:1px solid var(--border);background:var(--panel2);border-radius:8px;padding:7px 12px;cursor:pointer;font-size:13px">Import JSON
-    <input id="importFile" type="file" accept=".json,application/json" style="display:none"></label>
-  <span id="tokenEstimate" style="color:var(--muted);font-size:12px" role="status"></span>
-  <details>
-    <summary>System prompt &amp; presets (saved in this browser)</summary>
-    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:6px">
-      <label for="presetSelect" style="color:var(--muted);font-size:12px">Preset</label>
-      <select id="presetSelect" style="min-width:170px"></select>
-      <button class="ghost" onclick="applyPreset()">Use preset</button>
-      <button class="ghost" onclick="savePreset()">Save current as preset</button>
-      <button class="ghost" onclick="deletePreset()">Delete preset</button>
+<body data-mode="chat">
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+<linearGradient id="gwGrad" x1="0" y1="0" x2="24" y2="24" gradientUnits="userSpaceOnUse"><stop stop-color="#4f8cff"/><stop offset=".55" stop-color="#9b72f2"/><stop offset="1" stop-color="#2dd4bf"/></linearGradient>
+</defs></svg>
+
+<aside id="sidebar" aria-label="Conversations">
+  <div class="side-top">
+    <div class="logo-row">
+      <div class="logo-tile"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="url(#gwGrad)" d="M12 2c.7 5.8 4.2 9.3 10 10-5.8.7-9.3 4.2-10 10-.7-5.8-4.2-9.3-10-10C7.8 11.3 11.3 7.8 12 2z"/></svg></div>
+      <div>
+        <div class="wordmark">Gemweb<span class="grad-text">2api</span></div>
+        <div class="logo-sub">Gemini Web, as an API</div>
+      </div>
     </div>
-    <label for="systemPrompt" style="color:var(--muted);font-size:12px">System prompt sent with every message</label>
-    <textarea id="systemPrompt" rows="3" placeholder="e.g. You are a terse senior engineer. Answer with code first."></textarea>
-    <p style="color:var(--muted);font-size:12px;margin-top:6px">Shortcuts: Enter send · Shift+Enter new line · Ctrl+Enter send · Ctrl+/ search · Esc clear search · Ctrl+Shift+R regenerate. Attach images, video, PDF, audio, or text/code files below.</p>
-  </details>
-</div>
-<div id="messages" aria-live="polite" aria-label="Conversation"><div class="empty">Ask anything — replies stream in live.</div></div>
-<div id="attachRow" style="border-top:1px solid var(--border);padding:10px 16px 0;display:flex;gap:10px;max-width:900px;width:100%;margin:0 auto;flex-wrap:wrap;align-items:center">
-  <label style="color:var(--muted);font-size:12px">Attach</label>
-  <input type="file" id="attachFile" accept="image/*,video/*,audio/*,.pdf,.txt,.md,.csv,.json,.xml,.html,.yaml,.yml,.toml,.py,.js,.ts,.java,.c,.cpp,.css,.sh,.ps1,.sql,.log" style="max-width:260px">
-  <input id="attachUrl" placeholder="…or paste a public image/video/PDF/audio/text URL" style="flex:1;min-width:200px">
-  <span id="attachName" style="color:var(--muted);font-size:12px"></span>
-</div>
-<div id="composer">
-  <textarea id="input" rows="2" placeholder="Type a message… (Enter to send)"></textarea>
-  <button id="sendBtn" onclick="send()">Send</button>
-</div>
+    <span id="planPill" title=""></span>
+    <button id="newChatBtn" class="btn-primary" onclick="newChat()">
+      <svg class="ic" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>New chat
+    </button>
+    <div class="search-wrap">
+      <svg class="ic" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      <input id="chatSearch" type="search" placeholder="Search chats…" aria-label="Search this conversation and your chat history">
+      <kbd>Ctrl K</kbd>
+    </div>
+  </div>
+
+  <nav id="convList" aria-label="Chat history"></nav>
+
+  <div id="chatTools">
+    <span class="label-caps">Conversation</span>
+    <div class="tools-grid">
+      <button class="ghost" onclick="regenerate()" title="Drop the last reply and ask again (Ctrl+Shift+R)">
+        <svg class="ic" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v6h-6"/></svg>Regenerate</button>
+      <button class="ghost" onclick="editLast()" title="Put your last message back in the box">
+        <svg class="ic" viewBox="0 0 24 24"><path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>Edit last</button>
+      <button class="ghost" onclick="exportChat()" title="Download this conversation as JSON">
+        <svg class="ic" viewBox="0 0 24 24"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M4 21h16"/></svg>Export</button>
+      <label class="ghost" title="Import a conversation JSON file" style="cursor:pointer">
+        <svg class="ic" viewBox="0 0 24 24"><path d="M12 15V3"/><path d="m7 8 5-5 5 5"/><path d="M4 21h16"/></svg>Import
+        <input id="importFile" type="file" accept=".json,application/json" style="display:none"></label>
+      <button class="ghost danger" onclick="clearChat()" title="Clear this conversation" style="grid-column:1/-1">
+        <svg class="ic" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3m-8 0 1 13h8l1-13"/></svg>Clear conversation</button>
+    </div>
+  </div>
+
+  <div class="side-foot">
+    <label class="label-caps" for="apiKey">API key</label>
+    <div class="key-row">
+      <input id="apiKey" type="password" placeholder="gw2a-… (optional if auth is off)" autocomplete="off">
+      <button id="keyEye" class="icon-btn" onclick="toggleKeyVisibility()" aria-label="Show or hide the API key" title="Show or hide the API key">
+        <svg class="ic" viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+      </button>
+    </div>
+    <p class="key-note">Saved only in this browser.</p>
+    <div class="side-nav">
+      <a class="ghost" href="/dashboard" title="Gateway dashboard">
+        <svg class="ic" viewBox="0 0 24 24"><rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="8" rx="2"/><rect x="3" y="13" width="8" height="8" rx="2"/><rect x="13" y="13" width="8" height="8" rx="2"/></svg>Dashboard</a>
+      <a class="ghost" href="/docs" title="API documentation">
+        <svg class="ic" viewBox="0 0 24 24"><path d="m8 8-4 4 4 4m8-8 4 4-4 4M13 4l-2 16"/></svg>Docs</a>
+    </div>
+    <button class="ghost" id="themeBtn" onclick="toggleTheme()" aria-label="Toggle light or dark theme">
+      <svg class="ic ic-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+      <svg class="ic ic-moon" viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8Z"/></svg>
+      <span id="themeLabel">Light</span>&nbsp;theme
+    </button>
+  </div>
+</aside>
+<div id="backdrop" onclick="closeDrawer()"></div>
+
+<main>
+  <header id="topbar">
+    <button id="menuBtn" class="icon-btn" onclick="openDrawer()" aria-label="Open chat history">
+      <svg class="ic" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+    </button>
+    <div class="model-wrap">
+      <svg class="model-spark" viewBox="0 0 24 24" aria-hidden="true"><path fill="url(#gwGrad)" d="M12 2c.7 5.8 4.2 9.3 10 10-5.8.7-9.3 4.2-10 10-.7-5.8-4.2-9.3-10-10C7.8 11.3 11.3 7.8 12 2z"/></svg>
+      <label for="modelSelect" class="label-caps" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)">Model</label>
+      <select id="modelSelect" aria-label="Model"><option value="gemini-4-neon">gemini-4-neon</option></select>
+    </div>
+    <span class="base-chip" id="baseChip">
+      <span id="modelBase" class="mono"></span>
+      <button class="icon-btn" onclick="copyModelBase()" aria-label="Copy the model base URL" title="Copy base URL">
+        <svg class="ic" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2.5"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+      </button>
+    </span>
+    <span class="top-spacer"></span>
+    <span class="token-pill" id="tokenPill">
+      <span class="token-track"><span id="tokenFill" style="display:block"></span></span>
+      <span id="tokenEstimate" role="status"></span>
+    </span>
+    <button id="systemBtn" class="ghost" onclick="toggleSystemPanel(event)" aria-haspopup="true" aria-expanded="false" title="System prompt and presets">
+      <svg class="ic" viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h4m4 0h8"/><circle cx="16" cy="7" r="2.4"/><circle cx="10" cy="17" r="2.4"/></svg>
+      <span class="sys-label">System prompt</span><span id="systemDot"></span>
+    </button>
+
+    <section id="systemPanel" aria-label="System prompt and presets">
+      <h2>System prompt <span class="grad-text">&amp; presets</span></h2>
+      <p class="panel-sub">Sent with every message in this browser. Leave it empty for plain Gemini.</p>
+      <div class="panel-row">
+        <label for="presetSelect" class="label-caps">Preset</label>
+        <select id="presetSelect"></select>
+        <button class="ghost" onclick="applyPreset()">Use</button>
+      </div>
+      <div class="panel-row" style="margin-top:-4px">
+        <button class="ghost" onclick="savePreset()">
+          <svg class="ic" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>Save current as preset</button>
+        <button class="ghost danger" onclick="deletePreset()">Delete preset</button>
+      </div>
+      <label for="systemPrompt" class="label-caps">System prompt</label>
+      <textarea id="systemPrompt" rows="4" placeholder="e.g. You are a terse senior engineer. Answer with code first."></textarea>
+      <p class="shortcut-note">
+        <kbd>Enter</kbd> send · <kbd>Shift</kbd>+<kbd>Enter</kbd> new line · <kbd>Ctrl</kbd>+<kbd>Enter</kbd> send ·
+        <kbd>Ctrl</kbd>+<kbd>K</kbd> or <kbd>Ctrl</kbd>+<kbd>/</kbd> search · <kbd>Esc</kbd> close / clear search ·
+        <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>R</kbd> regenerate.<br>
+        Attach images, video, PDF, audio, or text/code files from the composer below.
+      </p>
+    </section>
+  </header>
+
+  <div id="hint">
+    <svg class="ic" viewBox="0 0 24 24"><circle cx="8" cy="15" r="4.5"/><path d="m11.2 11.8 8.3-8.3M16 7l3 3m-6.5.5 2.5 2.5"/></svg>
+    <p><b>No API key set.</b> If this server has API keys configured, create one on the
+    <a href="/dashboard">dashboard under API Keys</a>, paste it into the sidebar, and it will be saved in this browser.
+    If auth is off, you can just start chatting.</p>
+  </div>
+
+  <div id="messages" aria-live="polite" aria-label="Conversation"></div>
+
+  <div id="composerWrap">
+    <div class="composer-inner">
+      <div id="modeBar">
+        <div class="segmented" role="group" aria-label="Mode">
+          <button id="modeChat" onclick="setMode('chat')" aria-pressed="true">
+            <svg class="ic" viewBox="0 0 24 24"><path d="M21 11.5a8.5 8.5 0 0 1-8.5 8.5c-1.5 0-3-.4-4.2-1.1L3 20l1.1-5.3A8.5 8.5 0 1 1 21 11.5Z"/></svg>Chat</button>
+          <button id="modeImage" onclick="setMode('image')" aria-pressed="false">
+            <svg class="ic" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10" r="1.8"/><path d="m5 19 5.5-5.5 3 3L17 13l3 3"/></svg>Create image</button>
+          <button id="modeVideo" onclick="setMode('video')" aria-pressed="false">
+            <svg class="ic" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3.5"/><path d="m10.5 9.5 5 2.5-5 2.5Z"/></svg>Create video</button>
+        </div>
+        <span id="modeNote"></span>
+      </div>
+      <section id="mediaOptions" aria-label="Generation options"></section>
+      <section id="mediaLocked" aria-label="Video needs a paid plan"></section>
+      <div id="attachRow">
+        <div id="urlPanel">
+          <svg class="ic" viewBox="0 0 24 24"><path d="M10 14a5 5 0 0 0 7.1 0l2.4-2.4a5 5 0 0 0-7.1-7.1L11 5.9"/><path d="M14 10a5 5 0 0 0-7.1 0L4.5 12.4a5 5 0 0 0 7.1 7.1L13 18.1"/></svg>
+          <input id="attachUrl" placeholder="Paste a public image, video, PDF, audio or text URL…" aria-label="Attachment URL">
+          <button class="ghost" onclick="closeUrlPanel()">Done</button>
+        </div>
+        <div id="attachChip">
+          <span id="attachThumb"></span>
+          <span style="min-width:0">
+            <span id="attachName" style="display:block"></span>
+            <span class="attach-kind" id="attachKind"></span>
+          </span>
+          <button id="attachRemove" class="icon-btn" onclick="clearAttachment()" aria-label="Remove attachment" title="Remove attachment">
+            <svg class="ic" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>
+          </button>
+        </div>
+        <input type="file" id="attachFile" accept="image/*,video/*,audio/*,.pdf,.txt,.md,.csv,.json,.xml,.html,.yaml,.yml,.toml,.py,.js,.ts,.java,.c,.cpp,.css,.sh,.ps1,.sql,.log" style="display:none" aria-label="Attach a file">
+      </div>
+
+      <div id="composer">
+        <textarea id="input" rows="1" placeholder="Ask Gemini…" aria-label="Message"></textarea>
+        <div class="composer-bar">
+          <button class="icon-btn" id="attachBtn" onclick="document.getElementById('attachFile').click()" aria-label="Attach a file" title="Attach an image, video, PDF, audio or text/code file">
+            <svg class="ic" viewBox="0 0 24 24"><path d="m20.5 11.5-8.6 8.6a5 5 0 0 1-7.1-7.1l9-9a3.4 3.4 0 0 1 4.8 4.8l-8.8 8.8a1.7 1.7 0 0 1-2.4-2.4l7.9-7.9"/></svg>
+          </button>
+          <button class="icon-btn" id="urlBtn" onclick="toggleUrlPanel()" aria-label="Attach from a URL" title="Attach from a public URL">
+            <svg class="ic" viewBox="0 0 24 24"><path d="M10 14a5 5 0 0 0 7.1 0l2.4-2.4a5 5 0 0 0-7.1-7.1L11 5.9"/><path d="M14 10a5 5 0 0 0-7.1 0L4.5 12.4a5 5 0 0 0 7.1 7.1L13 18.1"/></svg>
+          </button>
+          <span class="attach-hint">Images · video · PDF · audio · code</span>
+          <button id="sendBtn" onclick="send()" aria-label="Send" title="Send (Enter)" disabled>
+            <svg class="ic" viewBox="0 0 24 24"><path d="M12 19V5m-6.5 6.5L12 5l6.5 6.5"/></svg>
+          </button>
+        </div>
+      </div>
+      <p class="composer-note"><kbd>Enter</kbd> to send · <kbd>Shift</kbd>+<kbd>Enter</kbd> for a new line<span class="wide-only"> · <kbd>Ctrl</kbd>+<kbd>K</kbd> search · <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>R</kbd> regenerate</span> — Gemini can make mistakes, check important answers.</p>
+    </div>
+  </div>
+</main>
+<div id="toast" role="status"><svg class="ic" viewBox="0 0 24 24"><path d="m4.5 12.5 5 5 10-11"/></svg><span id="toastText"></span></div>
 <script>
 const KEY = 'gw2a_api_key', HIST = 'gw2a_chat_history';
+const CONVS = 'gw2a_chat_conversations', ACTIVE = 'gw2a_chat_active';
 const PREFERRED = ['gemini-4-neon','gemini-4-carbon','gemini-4-hydrogen','gemini-4-argon'];
 const modelSelect = document.getElementById('modelSelect');
 const keyInput = document.getElementById('apiKey');
@@ -6123,40 +11882,1188 @@ const modelBaseEl = document.getElementById('modelBase');
 let modelBaseUrls = {};
 let history = [];
 try { history = JSON.parse(localStorage.getItem(HIST) || '[]'); } catch(e) { history = []; }
+if(!Array.isArray(history)) history = [];
 keyInput.value = localStorage.getItem(KEY) || '';
 let streaming = false;
+let thumbUrl = null;
+
+/* Inline stroke icons (24 viewBox, 1.8 stroke) + the gradient spark. */
+function ic(paths){ return '<svg class="ic" viewBox="0 0 24 24" aria-hidden="true">' + paths + '</svg>'; }
+function spark(cls){
+  return '<svg class="' + (cls || '') + '" viewBox="0 0 24 24" aria-hidden="true">'
+    + '<path fill="url(#gwGrad)" d="M12 2c.7 5.8 4.2 9.3 10 10-5.8.7-9.3 4.2-10 10-.7-5.8-4.2-9.3-10-10C7.8 11.3 11.3 7.8 12 2z"/></svg>';
+}
+const ICONS = {
+  copy: ic('<rect x="9" y="9" width="12" height="12" rx="2.5"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>'),
+  redo: ic('<path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v6h-6"/>'),
+  pencil: ic('<path d="M17 3a2.8 2.8 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/>'),
+  trash: ic('<path d="M4 7h16M9 7V4h6v3m-8 0 1 13h8l1-13"/>'),
+  clip: ic('<path d="m20.5 11.5-8.6 8.6a5 5 0 0 1-7.1-7.1l9-9a3.4 3.4 0 0 1 4.8 4.8l-8.8 8.8a1.7 1.7 0 0 1-2.4-2.4l7.9-7.9"/>'),
+  file: ic('<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z"/><path d="M14 3v5h5"/>'),
+  link: ic('<path d="M10 14a5 5 0 0 0 7.1 0l2.4-2.4a5 5 0 0 0-7.1-7.1L11 5.9"/><path d="M14 10a5 5 0 0 0-7.1 0L4.5 12.4a5 5 0 0 0 7.1 7.1L13 18.1"/>'),
+  alert: ic('<path d="M12 3 2.5 20h19Z"/><path d="M12 9.5V14m0 3.2v.3"/>'),
+  bulb: ic('<path d="M9 18h6m-5 3h4M12 3a6 6 0 0 0-3.6 10.8c.6.5 1 1.3 1.1 2.2h5c.1-.9.5-1.7 1.1-2.2A6 6 0 0 0 12 3Z"/>'),
+  code: ic('<path d="m8 8-4 4 4 4m8-8 4 4-4 4M13 4l-2 16"/>'),
+  globe: ic('<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.7 3.8 9S14.5 18.4 12 21c-2.5-2.6-3.8-5.7-3.8-9S9.5 5.6 12 3Z"/>'),
+  chart: ic('<path d="M4 20V10m6 10V4m6 16v-8m4 8H2"/>'),
+  lang: ic('<path d="M4 5h9M8.5 3v2c0 4-2.4 7.6-5.5 9.5M6 9.5c1.2 2.6 3.6 4.9 6.5 6M13 21l4.5-10L22 21m-7.5-3.5h6"/>'),
+  image: ic('<rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10" r="1.8"/><path d="m5 19 5.5-5.5 3 3L17 13l3 3"/>'),
+  video: ic('<rect x="3" y="5" width="18" height="14" rx="3.5"/><path d="m10.5 9.5 5 2.5-5 2.5Z"/>'),
+  download: ic('<path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M4 21h16"/>'),
+  lock: ic('<rect x="5" y="11" width="14" height="9.5" rx="2.5"/><path d="M8 11V8a4 4 0 0 1 8 0v3m-4 4.5v2"/>'),
+  wand: ic('<path d="m5 19 11.5-11.5M14 4l.7 1.8L16.5 6.5l-1.8.7L14 9l-.7-1.8L11.5 6.5l1.8-.7ZM19 11l.5 1.3L20.8 13l-1.3.5L19 14.8l-.5-1.3L17.2 13l1.3-.5Z"/>'),
+  team: ic('<circle cx="9" cy="8" r="3.2"/><path d="M3.5 20c.6-3.2 2.8-5 5.5-5s4.9 1.8 5.5 5M16 5.4a3.2 3.2 0 0 1 0 5.7M17.5 15.3c1.7.7 2.7 2.3 3 4.7"/>')
+};
 
 function esc(s){ return String(s==null?'':s).replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
-function refreshHint(){ hintEl.style.display = keyInput.value.trim() ? 'none' : 'block'; }
+function refreshHint(){ hintEl.classList.toggle('show', !keyInput.value.trim()); }
 keyInput.addEventListener('change', ()=>{ localStorage.setItem(KEY, keyInput.value.trim()); refreshHint(); loadModels(); });
+function toggleKeyVisibility(){ keyInput.type = keyInput.type === 'password' ? 'text' : 'password'; keyInput.focus(); }
 function headers(){ const h = {'Content-Type':'application/json'}; const k = keyInput.value.trim(); if(k) h['Authorization'] = 'Bearer '+k; return h; }
+let toastTimer = null;
+function toast(text){
+  const t = document.getElementById('toast');
+  document.getElementById('toastText').textContent = text;
+  t.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(()=>t.classList.remove('show'), 1900);
+}
+
+/* ---------- conversations ----------
+   gw2a_chat_history stays exactly what it always was — the current
+   conversation, capped at 50 messages — so nothing downstream changes.
+   The sidebar list is an extra local index of past conversations that
+   the current one is mirrored into on every save. */
+let conversations = [];
+let activeId = null;
+function newConvId(){ return 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
+function cleanRows(rows){
+  return (Array.isArray(rows) ? rows : [])
+    .filter(m=>m && (m.role==='user' || m.role==='assistant') && typeof m.content === 'string');
+}
+function convTitle(rows){
+  const first = rows.find(m=>m.role === 'user') || rows[0];
+  if(!first) return 'New chat';
+  const t = String(first.content || '').replace(/\n\[Attached [^\]]*\]$/, '').replace(/\s+/g, ' ').trim();
+  return t ? t.slice(0, 80) : 'New chat';
+}
+(function loadConversations(){
+  try{ conversations = JSON.parse(localStorage.getItem(CONVS) || '[]'); }catch(e){ conversations = []; }
+  if(!Array.isArray(conversations)) conversations = [];
+  conversations = conversations
+    .filter(c=>c && Array.isArray(c.history) && c.history.length)
+    .map(c=>({
+      id: String(c.id || '').replace(/[^A-Za-z0-9_-]/g, '') || newConvId(),
+      title: String(c.title || convTitle(cleanRows(c.history))),
+      updated: Number(c.updated) || Date.now(),
+      history: cleanRows(c.history).slice(-50)
+    }))
+    .filter(c=>c.history.length)
+    .sort((a,b)=>b.updated - a.updated).slice(0, 60);
+  const stored = localStorage.getItem(ACTIVE) || '';
+  const found = conversations.find(c=>c.id === stored);
+  if(found){ activeId = found.id; history = found.history.slice(); }
+  else if(history.length && !stored){
+    /* First run of the new UI (or a cleared index): adopt the existing
+       gw2a_chat_history as the current conversation instead of losing it. */
+    activeId = newConvId();
+    conversations.unshift({id:activeId, title:convTitle(history), updated:Date.now(), history:history.slice(-50)});
+  } else if(!history.length){ activeId = null; }
+})();
+function persistConversations(){
+  try{
+    localStorage.setItem(CONVS, JSON.stringify(conversations.slice(0, 60)));
+    localStorage.setItem(ACTIVE, activeId || '');
+  }catch(e){ /* storage full: gw2a_chat_history still carries the current chat */ }
+}
+function saveHistory(){
+  try{ localStorage.setItem(HIST, JSON.stringify(history.slice(-50))); }catch(e){}
+  if(history.length){
+    if(!activeId) activeId = newConvId();
+    const rows = history.slice(-50);
+    const existing = conversations.find(c=>c.id === activeId);
+    if(existing){ existing.title = convTitle(rows); existing.updated = Date.now(); existing.history = rows; }
+    else conversations.unshift({id:activeId, title:convTitle(rows), updated:Date.now(), history:rows});
+    conversations.sort((a,b)=>b.updated - a.updated);
+    conversations = conversations.slice(0, 60);
+  } else if(activeId){
+    conversations = conversations.filter(c=>c.id !== activeId);
+    activeId = null;
+  }
+  persistConversations();
+}
+function newChat(){
+  if(streaming) return;
+  if(history.length){ saveHistory(); history = []; }
+  activeId = null;
+  try{ localStorage.setItem(HIST, '[]'); }catch(e){}
+  persistConversations();
+  document.getElementById('chatSearch').value = '';
+  clearAttachment(); render(); closeDrawer(); input.focus();
+}
+function selectConversation(id){
+  if(streaming || id === activeId){ closeDrawer(); return; }
+  if(history.length) saveHistory();
+  const c = conversations.find(x=>x.id === id);
+  if(!c) return;
+  activeId = c.id; history = c.history.slice();
+  try{ localStorage.setItem(HIST, JSON.stringify(history.slice(-50))); }catch(e){}
+  persistConversations();
+  document.getElementById('chatSearch').value = '';
+  clearAttachment(); render(); closeDrawer();
+}
+function deleteConversation(id, event){
+  if(event) event.stopPropagation();
+  if(streaming && id === activeId) return;
+  const c = conversations.find(x=>x.id === id);
+  if(!c || !confirm('Delete this conversation?\n\n' + c.title)) return;
+  conversations = conversations.filter(x=>x.id !== id);
+  if(id === activeId){
+    activeId = null; history = [];
+    try{ localStorage.setItem(HIST, '[]'); }catch(e){}
+  }
+  persistConversations(); render();
+}
+function convWhen(ts){
+  const d = new Date(ts), now = new Date();
+  const day = x=>new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const diff = Math.round((day(now) - day(d)) / 86400000);
+  if(diff <= 0) return d.toLocaleTimeString([], {hour:'numeric', minute:'2-digit'});
+  if(diff === 1) return 'Yesterday';
+  if(diff < 7) return d.toLocaleDateString([], {weekday:'long'});
+  return d.toLocaleDateString([], {day:'numeric', month:'short', year: d.getFullYear() === now.getFullYear() ? undefined : 'numeric'});
+}
+function convGroup(ts){
+  const d = new Date(ts), now = new Date();
+  const day = x=>new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const diff = Math.round((day(now) - day(d)) / 86400000);
+  return diff <= 0 ? 'Today' : diff === 1 ? 'Yesterday' : diff < 7 ? 'This week' : 'Earlier';
+}
+function renderSidebar(){
+  const list = document.getElementById('convList');
+  const q = (document.getElementById('chatSearch').value || '').trim().toLowerCase();
+  const shown = conversations.filter(c=>!q
+    || c.title.toLowerCase().includes(q)
+    || c.history.some(m=>String(m.content || '').toLowerCase().includes(q)));
+  if(!shown.length){
+    list.innerHTML = '<p class="conv-empty">' + (q
+      ? 'No chats match that search.'
+      : 'No conversations yet.<br>Your chats will live here, in this browser.') + '</p>';
+    return;
+  }
+  let html = '', group = null;
+  for(const c of shown){
+    const g = convGroup(c.updated);
+    if(g !== group){ group = g; html += '<div class="conv-group label-caps">' + esc(g) + '</div>'; }
+    const n = c.history.length;
+    html += '<div class="conv' + (c.id === activeId ? ' active' : '') + '" role="button" tabindex="0"'
+      + ' aria-current="' + (c.id === activeId ? 'true' : 'false') + '"'
+      + ' onclick="selectConversation(\'' + c.id + '\')"'
+      + ' onkeydown="if(event.key===\'Enter\'||event.key===\' \'){event.preventDefault();selectConversation(\'' + c.id + '\')}"'
+      + ' title="' + esc(c.title) + '">'
+      + '<span class="conv-main"><span class="conv-title" style="display:block">' + esc(c.title) + '</span>'
+      + '<span class="conv-meta" style="display:block">' + esc(convWhen(c.updated)) + ' · ' + n + (n === 1 ? ' message' : ' messages') + '</span></span>'
+      + '<button class="conv-del" onclick="deleteConversation(\'' + c.id + '\', event)" aria-label="Delete this conversation" title="Delete chat">'
+      + ICONS.trash + '</button></div>';
+  }
+  list.innerHTML = html;
+}
+function openDrawer(){ document.body.classList.add('nav-open'); }
+function closeDrawer(){ document.body.classList.remove('nav-open'); }
+
+/* ---------- markdown (XSS-safe) ----------
+   Every character of model/user text is escaped FIRST; the formatters
+   below only ever run over escaped text and only emit tags they build
+   themselves. Links are limited to http(s)/mailto, code is never
+   re-processed, and no raw HTML from a reply can reach the page. */
+function mdInline(escaped){
+  /* Split out `code spans` so emphasis/link rules cannot touch them. */
+  return escaped.split(/(`[^`\n]+`)/g).map(part=>{
+    if(part.length > 1 && part.startsWith('`') && part.endsWith('`')){
+      return '<code class="inline">' + part.slice(1, -1) + '</code>';
+    }
+    return part
+      .replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+|mailto:[^\s)]+)\)/g,
+        '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
+      .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
+      .replace(/__([^_\n]+)__/g, '<strong>$1</strong>')
+      .replace(/~~([^~\n]+)~~/g, '<del>$1</del>')
+      .replace(/(^|[^*\w])\*([^*\n]+)\*/g, '$1<em>$2</em>')
+      .replace(/(^|[^_\w])_([^_\n]+)_/g, '$1<em>$2</em>');
+  }).join('');
+}
+function codeBlock(lang, code){
+  const label = String(lang || '').replace(/[^A-Za-z0-9+#.\-]/g, '').slice(0, 24) || 'code';
+  return '<div class="codeblock"><div class="code-head"><span class="code-lang">' + esc(label) + '</span>'
+    + '<button class="code-copy" onclick="copyCode(this)" aria-label="Copy this code block">' + ICONS.copy + 'Copy</button></div>'
+    + '<pre><code>' + esc(code.replace(/\n$/, '')) + '</code></pre></div>';
+}
+function isTableRow(line){ return /^\s*\|.*\|\s*$/.test(line); }
+function tableCells(line){
+  return line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c=>c.trim());
+}
+function mdToHtml(src){
+  const lines = String(src == null ? '' : src).replace(/\r\n?/g, '\n').split('\n');
+  const out = [];
+  let i = 0;
+  const blank = l=>!String(l || '').trim();
+  while(i < lines.length){
+    const line = lines[i];
+    if(blank(line)){ i++; continue; }
+
+    const fence = line.match(/^\s*```+\s*([A-Za-z0-9+#.\-]*)\s*$/);
+    if(fence){
+      const buf = []; i++;
+      while(i < lines.length && !/^\s*```+\s*$/.test(lines[i])){ buf.push(lines[i]); i++; }
+      i++; /* closing fence, or end of a still-streaming block */
+      out.push(codeBlock(fence[1], buf.join('\n')));
+      continue;
+    }
+    const head = line.match(/^(#{1,6})\s+(.*)$/);
+    if(head){
+      const n = head[1].length;
+      out.push('<h' + n + '>' + mdInline(esc(head[2].trim())) + '</h' + n + '>');
+      i++; continue;
+    }
+    if(/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)){ out.push('<hr>'); i++; continue; }
+
+    if(isTableRow(line) && i + 1 < lines.length && /^\s*\|[\s:|-]+\|\s*$/.test(lines[i + 1])
+        && lines[i + 1].includes('-')){
+      const headCells = tableCells(line);
+      i += 2;
+      const rows = [];
+      while(i < lines.length && isTableRow(lines[i])){ rows.push(tableCells(lines[i])); i++; }
+      out.push('<div class="table-scroll"><table><thead><tr>'
+        + headCells.map(c=>'<th>' + mdInline(esc(c)) + '</th>').join('')
+        + '</tr></thead><tbody>'
+        + rows.map(r=>'<tr>' + headCells.map((_, k)=>'<td>' + mdInline(esc(r[k] == null ? '' : r[k])) + '</td>').join('') + '</tr>').join('')
+        + '</tbody></table></div>');
+      continue;
+    }
+    if(/^\s*>\s?/.test(line)){
+      const buf = [];
+      while(i < lines.length && /^\s*>\s?/.test(lines[i])){ buf.push(lines[i].replace(/^\s*>\s?/, '')); i++; }
+      out.push('<blockquote>' + buf.filter(l=>l.trim()).map(l=>'<p>' + mdInline(esc(l.trim())) + '</p>').join('') + '</blockquote>');
+      continue;
+    }
+    const ulItem = l=>l.match(/^\s*[-*+]\s+(.*)$/);
+    const olItem = l=>l.match(/^\s*\d+[.)]\s+(.*)$/);
+    if(ulItem(line) || olItem(line)){
+      const ordered = !!olItem(line);
+      const match = ordered ? olItem : ulItem;
+      const items = [];
+      while(i < lines.length){
+        const m = match(lines[i]);
+        if(m){ items.push(m[1]); i++; continue; }
+        /* a wrapped continuation line belonging to the last item */
+        if(items.length && /^\s{2,}\S/.test(lines[i]) && !blank(lines[i])){
+          items[items.length - 1] += ' ' + lines[i].trim(); i++; continue;
+        }
+        break;
+      }
+      const tag = ordered ? 'ol' : 'ul';
+      out.push('<' + tag + '>' + items.map(t=>'<li>' + mdInline(esc(t.trim())) + '</li>').join('') + '</' + tag + '>');
+      continue;
+    }
+    const buf = [line.trim()]; i++;
+    while(i < lines.length && !blank(lines[i])
+        && !/^\s*```/.test(lines[i]) && !/^#{1,6}\s+/.test(lines[i])
+        && !/^\s*>\s?/.test(lines[i]) && !ulItem(lines[i]) && !olItem(lines[i])
+        && !isTableRow(lines[i]) && !/^\s*([-*_])(\s*\1){2,}\s*$/.test(lines[i])){
+      buf.push(lines[i].trim()); i++;
+    }
+    out.push('<p>' + buf.map(l=>mdInline(esc(l))).join('<br>') + '</p>');
+  }
+  return out.join('');
+}
+async function copyCode(btn){
+  const block = btn.closest('.codeblock');
+  const code = block ? block.querySelector('code') : null;
+  try{ await navigator.clipboard.writeText(code ? code.textContent : ''); toast('Code copied'); }
+  catch(e){ showError('Copy was blocked by the browser.'); }
+}
+
+/* ---------- modes, models & plan ----------
+   One conversation, three modes. The picker is filtered by the "kind"
+   field from /v1/models; /v1/plan (when it answers) clamps the options
+   to the best connected Google AI plan. Unknown plan never locks
+   anything out — attempts go through and Gemini has the final say. */
+let mode = 'chat';
+let allModels = [];
+let planInfo = null;
+const MODE_DEFAULTS = {chat:'gemini-4-neon', image:'nano-banana-3', video:'gemini-omni-1.2-flash'};
+const MODEL_ORDER = {
+  chat: PREFERRED,
+  image: ['nano-banana-3','nano-banana-pro','nano-banana-2.1','nano-banana-2','nano-banana-2-lite','nano-banana','imagen-4'],
+  video: ['gemini-omni-1.2-flash','veo-3.1','veo-3.1-fast','veo-3.1-lite']
+};
+let selectedModelByMode = {chat:'gemini-4-neon', image:'nano-banana-3', video:'gemini-omni-1.2-flash'};
+const IMAGE_ASPECTS = ['16:9','4:3','1:1','3:4','9:16'];
+function fbModel(id, kind, display, caps, required){
+  return {id:id, kind:kind, display_name:display, capabilities:caps || {},
+    required_plan:required || 'free', available:null, lock_reason:null,
+    default_for: MODE_DEFAULTS[kind] === id ? kind : null, base_url:''};
+}
+const FALLBACK_MODELS = PREFERRED.map(id=>fbModel(id, 'chat', id, {chat:true})).concat([
+  fbModel('nano-banana-3','image','Nano Banana 3',
+    {generate:true, edit:true, aspect_ratios:IMAGE_ASPECTS, max_images:10, resolutions:['1K','2K','4K','8K'], transparent_background:true,
+     notes:'Precision edits, layers, transparent backgrounds and character consistency. SynthID watermark.'}),
+  fbModel('nano-banana-pro','image','Nano Banana Pro',
+    {generate:true, edit:true, aspect_ratios:IMAGE_ASPECTS, max_images:10, resolutions:['1K','2K','4K'], transparent_background:true,
+     notes:'The most control — needs a paid Google AI plan.'}, 'pro'),
+  fbModel('nano-banana-2.1','image','Nano Banana 2.1',
+    {generate:true, edit:true, aspect_ratios:IMAGE_ASPECTS, max_images:4, resolutions:['1K','2K'], transparent_background:false}),
+  fbModel('nano-banana-2','image','Nano Banana 2',
+    {generate:true, edit:true, aspect_ratios:IMAGE_ASPECTS, max_images:4, resolutions:['1K','2K'], transparent_background:false}),
+  fbModel('nano-banana-2-lite','image','Nano Banana 2 Lite',
+    {generate:true, edit:true, aspect_ratios:IMAGE_ASPECTS, max_images:4, resolutions:['1K'], transparent_background:false, notes:'Built for speed.'}),
+  fbModel('nano-banana','image','Nano Banana',
+    {generate:true, edit:true, aspect_ratios:IMAGE_ASPECTS, max_images:4, resolutions:['1K'], transparent_background:false}),
+  fbModel('imagen-4','image','Imagen 4',
+    {generate:true, edit:false, aspect_ratios:IMAGE_ASPECTS, max_images:4, resolutions:['1K','2K'], transparent_background:false,
+     notes:'Dedicated text-to-image.'}),
+  fbModel('gemini-omni-1.2-flash','video','Gemini Omni 1.2 Flash',
+    {generate:true, edit:true, aspect_ratios:['16:9','9:16','1:1'], durations:[3,5,8,10,15], resolutions:['720p','1080p'],
+     audio:true, image_input:true, notes:'Video in the Gemini app — needs a paid Google AI plan. Plus may vary.'}, 'pro'),
+  fbModel('veo-3.1','video','Veo 3.1',
+    {generate:true, edit:false, aspect_ratios:['16:9','9:16'], durations:[8], resolutions:['720p','1080p','4K'], audio:true, image_input:true,
+     notes:'Veo lives in Flow and the Gemini API — it may not be reachable through Gemini Web cookies.'}, 'pro'),
+  fbModel('veo-3.1-fast','video','Veo 3.1 Fast',
+    {generate:true, edit:false, aspect_ratios:['16:9','9:16'], durations:[8], resolutions:['720p','1080p'], audio:true, image_input:true,
+     notes:'Veo lives in Flow and the Gemini API — it may not be reachable through Gemini Web cookies.'}, 'pro'),
+  fbModel('veo-3.1-lite','video','Veo 3.1 Lite',
+    {generate:true, edit:false, aspect_ratios:['16:9','9:16'], durations:[8], resolutions:['720p'], audio:true, image_input:true,
+     notes:'Veo lives in Flow and the Gemini API — it may not be reachable through Gemini Web cookies.'}, 'pro')
+]);
+let mediaOpts = {
+  image: {aspect:'16:9', count:1, resolution:'', transparent:false},
+  video: {aspect:'16:9', duration:8, resolution:'', audio:true},
+  auto_fallback: false
+};
+try{
+  const saved = JSON.parse(localStorage.getItem('gw2a_media_options') || 'null');
+  if(saved && typeof saved === 'object'){
+    if(saved.image) mediaOpts.image = Object.assign(mediaOpts.image, saved.image);
+    if(saved.video) mediaOpts.video = Object.assign(mediaOpts.video, saved.video);
+    mediaOpts.auto_fallback = !!saved.auto_fallback;
+  }
+}catch(e){}
+function saveMediaOpts(){ try{ localStorage.setItem('gw2a_media_options', JSON.stringify(mediaOpts)); }catch(e){} }
+function bestPlan(){ return planInfo && planInfo.best_plan ? String(planInfo.best_plan) : null; }
+function planKnown(){ const p = bestPlan(); return !!p && p !== 'unknown'; }
+function planLimits(){ return (planInfo && planInfo.limits) || {}; }
+function planLabel(p){
+  return {free:'Free', plus:'Google AI Plus', pro:'Google AI Pro', ultra:'Google AI Ultra',
+    workspace:'Workspace', unknown:'Plan unknown'}[p] || p;
+}
+function modelKind(entry){
+  if(entry.kind === 'image' || entry.kind === 'video' || entry.kind === 'chat') return entry.kind;
+  if(MODEL_ORDER.image.includes(entry.id)) return 'image';
+  if(MODEL_ORDER.video.includes(entry.id)) return 'video';
+  return 'chat';
+}
+function modelsFor(kind){
+  const order = MODEL_ORDER[kind] || [];
+  return allModels.filter(m=>modelKind(m) === kind).sort((a,b)=>{
+    const ia = order.indexOf(a.id), ib = order.indexOf(b.id);
+    if(ia >= 0 || ib >= 0) return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
+    return String(a.id).localeCompare(String(b.id));
+  });
+}
+function currentModel(){
+  return allModels.find(m=>m.id === modelSelect.value)
+    || {id:modelSelect.value, kind:mode, capabilities:{}};
+}
+function modelCaps(){ return currentModel().capabilities || {}; }
+function modelPlanLimits(){
+  const e = currentModel();
+  return (planKnown() && e.plan_limits && e.plan_limits[bestPlan()]) || null;
+}
+function shortLockReason(entry){
+  const raw = String(entry.lock_reason || '').trim();
+  if(raw) return raw.split(' — ')[0].split(' - ')[0];
+  const need = entry.required_plan && entry.required_plan !== 'free' ? entry.required_plan : 'pro';
+  return 'Needs ' + planLabel(need);
+}
+function renderModelOptions(){
+  const rows = modelsFor(mode);
+  if(!rows.length) return;
+  modelSelect.innerHTML = rows.map(m=>{
+    const locked = m.available === false;   /* null/undefined = unknown: stays selectable */
+    const name = m.display_name || m.id;
+    return '<option value="' + esc(m.id) + '"' + (locked ? ' disabled' : '')
+      + ' title="' + esc(locked ? (m.lock_reason || shortLockReason(m)) : m.id) + '">'
+      + esc(locked ? (name + '  ·  ' + shortLockReason(m)) : name) + '</option>';
+  }).join('');
+  const wanted = rows.find(m=>m.id === selectedModelByMode[mode] && m.available !== false);
+  const dflt = rows.find(m=>m.default_for === mode && m.available !== false)
+    || rows.find(m=>m.id === MODE_DEFAULTS[mode] && m.available !== false)
+    || rows.find(m=>m.available !== false) || rows[0];
+  modelSelect.value = (wanted || dflt).id;
+  selectedModelByMode[mode] = modelSelect.value;
+  modelSelect.title = modelSelect.value;
+}
+function renderPlanPill(){
+  const pill = document.getElementById('planPill');
+  const p = bestPlan();
+  if(!p){ pill.className = ''; pill.style.display = 'none'; return; }
+  pill.style.display = '';
+  pill.className = 'show' + ((p === 'pro' || p === 'ultra' || p === 'plus') ? ' paid' : '');
+  const total = planInfo.accounts_total, healthy = planInfo.accounts_healthy;
+  pill.innerHTML = spark() + '<span>' + esc(planLabel(p)) + '</span>';
+  pill.title = p === 'unknown'
+    ? 'The connected account plan could not be detected yet — everything stays attemptable. Set it manually in the dashboard if you like.'
+    : ('Best connected plan: ' + planLabel(p)
+       + (total != null ? ' · ' + healthy + ' of ' + total + ' accounts healthy' : ''));
+}
+async function loadPlan(){
+  try{
+    const r = await fetch('/v1/plan', {headers: headers()});
+    planInfo = r.ok ? await r.json() : null;
+  }catch(e){ planInfo = null; }   /* degrade: unknown plan, no lockout */
+  renderPlanPill();
+}
+function videoLocked(){
+  return mode === 'video' && planKnown() && bestPlan() === 'free' && planLimits().video === false;
+}
+function setMode(next, keepHash){
+  if(!MODE_DEFAULTS[next] || streaming) return;
+  mode = next;
+  document.body.setAttribute('data-mode', mode);
+  document.getElementById('modeChat').setAttribute('aria-pressed', mode === 'chat' ? 'true' : 'false');
+  document.getElementById('modeImage').setAttribute('aria-pressed', mode === 'image' ? 'true' : 'false');
+  document.getElementById('modeVideo').setAttribute('aria-pressed', mode === 'video' ? 'true' : 'false');
+  if(!keepHash){
+    try{ window.history.replaceState(null, '', mode === 'chat' ? location.pathname + location.search : '#' + mode); }catch(e){}
+  }
+  if(mode !== 'chat') closeSystemPanel();
+  renderModelOptions();
+  refreshModelBase();
+  renderMediaOptions();
+  syncModeUI();
+  render();
+}
+function syncModeUI(){
+  const locked = videoLocked();
+  const card = document.getElementById('mediaLocked');
+  card.classList.toggle('show', locked);
+  if(locked){
+    card.innerHTML = '<div class="locked-ic">' + ICONS.lock + '</div>'
+      + '<h2>Video needs a paid Google AI plan</h2>'
+      + '<p>The connected account is on the <b>Free</b> plan, and Gemini Omni video generation is a paid-plan '
+      + 'feature — so there is no point pretending a composer here would work. Connect a Google AI Pro or Ultra '
+      + 'account in the dashboard (or correct the plan there if detection got it wrong) and this unlocks itself: '
+      + 'Omni up to 10 seconds on Pro, 15 on Ultra.</p>'
+      + '<div class="locked-actions"><a class="btn-primary" href="/dashboard" style="text-decoration:none">Open the dashboard</a>'
+      + '<button class="ghost" onclick="setMode(\'image\')">' + ICONS.image + 'Create image instead</button>'
+      + '<button class="ghost" onclick="setMode(\'chat\')">Back to chat</button></div>';
+  }
+  document.getElementById('composer').style.display = locked ? 'none' : '';
+  document.getElementById('attachRow').style.display = locked ? 'none' : '';
+  const note = document.querySelector('.composer-note');
+  if(note) note.style.display = locked ? 'none' : '';
+  if(locked) document.getElementById('mediaOptions').classList.remove('show');
+  const hasAttach = !!((attachFile.files && attachFile.files[0]) || attachUrl.value.trim());
+  input.placeholder = mode === 'image'
+    ? (hasAttach ? 'Describe the edit — what should change?' : 'Describe an image to create…')
+    : mode === 'video'
+      ? (hasAttach ? 'Describe the video — your image is the starting frame…' : 'Describe a video to create…')
+      : 'Ask Gemini…';
+  const hint = document.querySelector('.attach-hint');
+  if(hint) hint.textContent = mode === 'image' ? 'Attach an image to edit it'
+    : mode === 'video' ? 'Attach a reference image (optional)'
+    : 'Images · video · PDF · audio · code';
+  document.getElementById('modeNote').textContent = mode === 'image'
+    ? 'Nano Banana, through your Gemini account'
+    : mode === 'video' ? 'Omni video — jobs keep running if you reload' : '';
+}
+
+/* ----- generation options, clamped to the connected plan ----- */
+function safeAspects(list){
+  const rows = (Array.isArray(list) ? list : []).filter(a=>/^\d{1,2}:\d{1,2}$/.test(String(a)));
+  return rows.length ? rows : IMAGE_ASPECTS.slice();
+}
+function safeResolutions(list){
+  return (Array.isArray(list) ? list : [])
+    .map(r=>String(r)).filter(r=>/^[A-Za-z0-9 ._-]{1,16}$/.test(r));
+}
+function maxImages(){
+  const pl = modelPlanLimits();
+  if(pl && Number(pl.max_images)) return Number(pl.max_images);
+  if(planKnown() && Number(planLimits().max_images)) return Number(planLimits().max_images);
+  return 10;   /* unknown plan: allow the attempt, the server names the real limit */
+}
+function imageResolutions(){
+  const pl = modelPlanLimits();
+  if(pl && safeResolutions(pl.resolutions).length) return safeResolutions(pl.resolutions);
+  if(planKnown() && safeResolutions(planLimits().image_resolutions).length){
+    return safeResolutions(planLimits().image_resolutions);
+  }
+  const caps = safeResolutions(modelCaps().resolutions);
+  return caps.length ? caps : ['1K','2K','4K'];
+}
+function videoDurations(){
+  let rows = (Array.isArray(modelCaps().durations) ? modelCaps().durations : [3,5,8,10,15])
+    .map(Number).filter(n=>Number.isFinite(n) && n > 0 && n <= 60);
+  if(!rows.length) rows = [8];
+  const pl = modelPlanLimits();
+  const cap = (pl && Number(pl.max_video_seconds))
+    || (planKnown() && Number(planLimits().max_video_seconds)) || null;
+  if(cap){
+    const within = rows.filter(n=>n <= cap);
+    rows = within.length ? within : [cap];
+    if(!rows.includes(cap) && modelCaps().durations == null) rows.push(cap);
+  }
+  return Array.from(new Set(rows)).sort((a,b)=>a-b);
+}
+function aspectChips(kind){
+  const opts = mediaOpts[kind];
+  const aspects = safeAspects(modelCaps().aspect_ratios);
+  if(!aspects.includes(opts.aspect)) opts.aspect = aspects.includes('16:9') ? '16:9' : aspects[0];
+  return '<div class="opt-group"><span class="label-caps">Aspect ratio</span><div class="chip-row">'
+    + aspects.map(a=>{
+        const p = a.split(':').map(Number);
+        let w = 22, h = Math.round(22 * p[1] / p[0]);
+        if(h > 19){ h = 19; w = Math.max(8, Math.round(19 * p[0] / p[1])); }
+        return '<button class="aspect-chip" aria-pressed="' + (opts.aspect === a) + '"'
+          + ' onclick="setMediaAspect(\'' + kind + '\',\'' + a + '\')" title="' + a + '">'
+          + '<span class="rect" style="width:' + w + 'px;height:' + Math.max(7, h) + 'px"></span>' + a + '</button>';
+      }).join('')
+    + '</div></div>';
+}
+function switchHtml(label, checked, handler, disabled, title){
+  return '<label class="switch-row"' + (title ? ' title="' + esc(title) + '"' : '') + '>'
+    + '<span class="switch"><input type="checkbox"' + (checked ? ' checked' : '')
+    + (disabled ? ' disabled' : '') + ' onchange="' + handler + '"><span class="track"></span></span>'
+    + esc(label) + '</label>';
+}
+function resolutionSelect(kind, rows){
+  const opts = mediaOpts[kind];
+  if(opts.resolution && !rows.includes(opts.resolution)) opts.resolution = '';
+  return '<div class="opt-group"><span class="label-caps">Resolution</span>'
+    + '<select class="opt-select" aria-label="Resolution" onchange="setMediaResolution(\'' + kind + '\', this.value)">'
+    + '<option value=""' + (!opts.resolution ? ' selected' : '') + '>Auto</option>'
+    + rows.map(r=>'<option value="' + esc(r) + '"' + (opts.resolution === r ? ' selected' : '') + '>' + esc(r) + '</option>').join('')
+    + '</select></div>';
+}
+function planOptionNote(){
+  const p = bestPlan();
+  if(!planKnown()){
+    return '<span class="plan-note">Plan not detected yet</span> — nothing is locked here; if Gemini refuses, '
+      + 'the error will say exactly what plan it needs. You can also set the plan manually in the dashboard.';
+  }
+  if(mode === 'image'){
+    const res = imageResolutions();
+    if(p === 'free') return '<span class="plan-note">Free plan:</span> up to ' + maxImages() + ' images at '
+      + esc(res[res.length - 1] || '1K') + '. Ten at once, 2K and Nano Banana Pro need Google AI Pro.';
+    return '<span class="plan-note">' + esc(planLabel(p)) + ' connected:</span> up to ' + maxImages()
+      + ' images at once' + (res.includes('2K') ? ', 2K unlocked' : '')
+      + (planLimits().nano_banana_pro ? ', Nano Banana Pro available' : '') + '.';
+  }
+  const d = videoDurations();
+  return '<span class="plan-note">' + esc(planLabel(p)) + ' connected:</span> video up to '
+    + d[d.length - 1] + ' seconds' + (p === 'pro' ? ' (Ultra stretches Omni to 15)' : '') + '.';
+}
+function renderMediaOptions(){
+  const panel = document.getElementById('mediaOptions');
+  if(mode === 'chat' || videoLocked()){ panel.classList.remove('show'); panel.innerHTML = ''; return; }
+  const caps = modelCaps();
+  let html = '<div class="opt-row">' + aspectChips(mode);
+  if(mode === 'image'){
+    const max = maxImages();
+    mediaOpts.image.count = Math.min(Math.max(1, Number(mediaOpts.image.count) || 1), max);
+    const counts = [];
+    for(let n = 1; n <= max; n++) counts.push(n);
+    html += '<div class="opt-group"><span class="label-caps">Images</span>'
+      + '<select class="opt-select" aria-label="How many images" onchange="setImageCount(this.value)">'
+      + counts.map(n=>'<option value="' + n + '"' + (mediaOpts.image.count === n ? ' selected' : '') + '>'
+          + n + (n === max && max > 1 ? ' (max)' : '') + '</option>').join('')
+      + '</select></div>'
+      + resolutionSelect('image', imageResolutions())
+      + '<div class="opt-group"><span class="label-caps">Background</span>'
+      + switchHtml('Transparent', mediaOpts.image.transparent && caps.transparent_background !== false,
+          'setTransparent(this.checked)', caps.transparent_background === false,
+          caps.transparent_background === false ? 'This model does not do transparent backgrounds' : 'Cut-out with no background')
+      + '</div>';
+  } else {
+    const durations = videoDurations();
+    if(!durations.includes(Number(mediaOpts.video.duration))){
+      mediaOpts.video.duration = durations.filter(d=>d <= 8).pop() || durations[0];
+    }
+    const pl = modelPlanLimits();
+    const res = safeResolutions((pl && pl.resolutions) || caps.resolutions);
+    html += '<div class="opt-group"><span class="label-caps">Duration</span><div class="chip-row">'
+      + durations.map(d=>'<button class="pill-chip" aria-pressed="' + (Number(mediaOpts.video.duration) === d) + '"'
+          + ' onclick="setVideoDuration(' + d + ')">' + d + 's</button>').join('')
+      + '</div></div>'
+      + (res.length ? resolutionSelect('video', res) : '')
+      + (caps.audio === false ? '' : '<div class="opt-group"><span class="label-caps">Sound</span>'
+          + switchHtml('Native audio', mediaOpts.video.audio, 'setVideoAudio(this.checked)', false, '')
+          + '</div>');
+  }
+  html += '<div class="opt-group"><span class="label-caps">If locked</span>'
+    + switchHtml('Use best available model', mediaOpts.auto_fallback, 'setAutoFallback(this.checked)', false,
+        'auto_fallback: if this model or these options exceed the connected plan, substitute the best available and say so')
+    + '</div></div>';
+  html += '<p class="opt-note">' + planOptionNote()
+    + (caps.notes ? ' <b>' + esc(currentModel().display_name || currentModel().id) + ':</b> ' + esc(caps.notes) : '')
+    + '<br>Generation runs through your signed-in Gemini account — the first run on your own setup is the real test. '
+    + 'Media links can expire, so download the keepers.</p>';
+  panel.innerHTML = html;
+  panel.classList.add('show');
+  saveMediaOpts();
+}
+function setMediaAspect(kind, value){ mediaOpts[kind].aspect = value; saveMediaOpts(); renderMediaOptions(); }
+function setMediaResolution(kind, value){ mediaOpts[kind].resolution = value; saveMediaOpts(); }
+function setImageCount(value){ mediaOpts.image.count = Number(value) || 1; saveMediaOpts(); }
+function setTransparent(on){ mediaOpts.image.transparent = !!on; saveMediaOpts(); }
+function setVideoDuration(n){ mediaOpts.video.duration = Number(n); saveMediaOpts(); renderMediaOptions(); }
+function setVideoAudio(on){ mediaOpts.video.audio = !!on; saveMediaOpts(); }
+function setAutoFallback(on){ mediaOpts.auto_fallback = !!on; saveMediaOpts(); }
+
+/* ---------- generated media: rendering, actions, jobs ---------- */
+function safeMediaUrl(u){
+  const s = String(u == null ? '' : u).trim();
+  if(/^https?:\/\//i.test(s)) return s;
+  if(/^data:(image|video)\//i.test(s)) return s;
+  if(/^\/(?!\/)/.test(s)) return location.origin + s;   /* same-origin gateway media */
+  return null;
+}
+function mediaUrls(media){
+  return (Array.isArray(media && media.urls) ? media.urls : []).map(safeMediaUrl).filter(Boolean);
+}
+function fallbackHtml(media){
+  const f = media && media.fallback;
+  if(!f) return '';
+  const clamped = f.clamped && Object.keys(f.clamped).length
+    ? ' Options clamped: ' + Object.keys(f.clamped).map(k=>k + ' → ' + f.clamped[k]).join(', ') + '.' : '';
+  return '<div class="fallback-note">' + ICONS.alert + '<div><b>Best available model used.</b> '
+    + 'You asked for <b>' + esc(f.requested_model || media.requested_model || '—') + '</b>, this ran on <b>'
+    + esc(f.used_model || media.model || '—') + '</b>'
+    + (f.reason ? ' — ' + esc(f.reason) : '') + '.' + esc(clamped) + '</div></div>';
+}
+function mediaMetaLine(media){
+  const bits = [media.model, media.aspect_ratio,
+    media.kind === 'video' && media.duration ? media.duration + 's' : '',
+    media.resolution || '', media.transparent_background ? 'transparent' : '',
+    media.edited ? 'edited from your image' : ''].filter(Boolean);
+  return '<p class="media-meta">' + esc(bits.join(' · '))
+    + (bits.length ? ' · ' : '') + 'links can expire — download anything you want to keep.</p>';
+}
+function mediaErrorHtml(m, i){
+  const media = m.media;
+  return '<div class="msg error" style="width:auto;max-width:none;margin:0">' + ICONS.alert
+    + '<div style="flex:1"><div class="err-title">' + (media.kind === 'video' ? 'Video' : 'Image') + ' generation failed</div>'
+    + esc(media.error || 'The gateway did not say why.')
+    + '<div style="margin-top:11px;display:flex;gap:8px;flex-wrap:wrap">'
+    + '<button class="ghost" onclick="regenerateMedia(' + i + ')">' + ICONS.redo + 'Try again</button>'
+    + '<a class="ghost" href="/dashboard">Check accounts &amp; plan</a></div></div></div>';
+}
+function jobCardHtml(m, i){
+  const media = m.media;
+  const since = Number(media.created_ms) || Date.now();
+  return '<div class="job-card" id="job-' + esc(String(media.job_id || i).replace(/[^A-Za-z0-9_-]/g, '')) + '">'
+    + '<div class="job-head">' + spark('spark-spin')
+    + '<div><div class="job-title">' + (media.status === 'queued' ? 'Your video is queued' : 'Creating your video…') + '</div>'
+    + '<div class="job-sub">' + esc(media.model || '') + (media.duration ? ' · ' + media.duration + 's' : '')
+    + (media.aspect_ratio ? ' · ' + esc(media.aspect_ratio) : '')
+    + ' · <span data-job-since="' + since + '">0:00</span> elapsed</div></div>'
+    + '<span class="job-status">' + esc(media.status || 'running') + '</span></div>'
+    + '<div class="job-track"><i></i></div>'
+    + '<p class="job-prompt">' + esc(media.prompt || '') + '</p>'
+    + '<p class="media-meta">Job <span class="mono">' + esc(media.job_id || '') + '</span> — checked every 5 seconds, '
+    + 'and it keeps running if you reload or switch chats.'
+    + (media.poll_note ? '<br><b>' + esc(media.poll_note) + '</b>' : '') + '</p>'
+    + (media.poll_note ? '<div style="margin-top:10px"><button class="ghost" onclick="resumeVideoJob(' + i + ')">'
+        + ICONS.redo + 'Check again</button></div>' : '')
+    + '</div>';
+}
+function mediaMessageHtml(m, i){
+  const media = m.media || {};
+  if(media.status === 'failed') return fallbackHtml(media) + mediaErrorHtml(m, i);
+  if(media.kind === 'video' && (media.status === 'queued' || media.status === 'running')){
+    return fallbackHtml(media) + jobCardHtml(m, i);
+  }
+  const urls = mediaUrls(media);
+  let html = fallbackHtml(media);
+  if(media.text) html += '<div class="md" style="margin-bottom:12px">' + mdToHtml(media.text) + '</div>';
+  if(!urls.length){
+    return html + '<div class="msg error" style="width:auto;max-width:none;margin:0">' + ICONS.alert
+      + '<div><div class="err-title">Media link unavailable</div>This result has no usable link any more — '
+      + 'generated links expire. Regenerate it below.</div></div>'
+      + '<div style="margin-top:10px"><button class="ghost" onclick="regenerateMedia(' + i + ')">'
+      + ICONS.redo + 'Regenerate</button></div>';
+  }
+  if(media.kind === 'video'){
+    html += urls.map((u, k)=>
+      '<div class="media-card"><video controls preload="metadata" src="' + esc(u) + '"></video>'
+      + '<div class="media-bar">'
+      + '<button onclick="downloadMedia(' + i + ',' + k + ')">' + ICONS.download + 'Download</button>'
+      + '<button onclick="copyMediaLink(' + i + ',' + k + ')">' + ICONS.link + 'Copy link</button>'
+      + '<button onclick="regenerateMedia(' + i + ')">' + ICONS.redo + 'Regenerate</button>'
+      + '</div></div>').join('');
+  } else {
+    html += '<div class="gallery' + (urls.length > 1 ? ' multi' : '') + '">'
+      + urls.map((u, k)=>
+        '<figure class="media-card"><img alt="' + esc('Generated image: ' + String(media.prompt || '').slice(0, 120))
+        + '" loading="lazy" src="' + esc(u) + '">'
+        + '<figcaption class="media-bar">'
+        + '<button onclick="downloadMedia(' + i + ',' + k + ')">' + ICONS.download + 'Download</button>'
+        + '<button onclick="copyMediaLink(' + i + ',' + k + ')">' + ICONS.link + 'Copy link</button>'
+        + '<button onclick="editGeneratedImage(' + i + ',' + k + ')">' + ICONS.wand + 'Edit</button>'
+        + '<button onclick="regenerateMedia(' + i + ')">' + ICONS.redo + 'Regenerate</button>'
+        + '</figcaption></figure>').join('')
+      + '</div>';
+  }
+  return html + mediaMetaLine(media);
+}
+function mediaUrlAt(i, k){
+  const m = history[i];
+  return m && m.media ? mediaUrls(m.media)[k] : null;
+}
+async function copyMediaLink(i, k){
+  const url = mediaUrlAt(i, k);
+  if(!url) return;
+  try{ await navigator.clipboard.writeText(url); toast('Link copied — it may expire'); }
+  catch(e){ showError('Copy was blocked by the browser.'); }
+}
+async function downloadMedia(i, k){
+  const url = mediaUrlAt(i, k);
+  const m = history[i];
+  if(!url || !m) return;
+  const kind = (m.media && m.media.kind) || 'image';
+  const ext = (url.split('?')[0].match(/\.(png|jpe?g|webp|gif|mp4|webm|mov)$/i) || [])[1]
+    || (kind === 'video' ? 'mp4' : 'png');
+  try{
+    const r = await fetch(url);
+    if(!r.ok) throw new Error('HTTP ' + r.status);
+    const blob = await r.blob();
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'gemweb2api-' + kind + '-' + new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-') + '.' + ext;
+    a.click();
+    setTimeout(()=>URL.revokeObjectURL(a.href), 4000);
+    toast('Download started');
+  }catch(e){
+    /* Cross-origin media often refuses fetch; opening it still lets the
+       browser save it with Ctrl+S / right-click. */
+    window.open(url, '_blank', 'noopener');
+    toast('Opened the file — save it from there');
+  }
+}
+function editGeneratedImage(i, k){
+  const url = mediaUrlAt(i, k);
+  if(!url || streaming) return;
+  setMode('image');
+  attachFile.value = '';
+  attachUrl.value = url;
+  refreshUrlChip();
+  syncModeUI();
+  input.placeholder = 'Describe the edit — what should change?';
+  input.focus();
+  toast('Image loaded — describe the edit');
+}
+function regenerateMedia(i){
+  const m = history[i];
+  if(!m || !m.media || streaming) return;
+  const media = m.media;
+  setMode(media.kind === 'video' ? 'video' : 'image');
+  if(media.model && modelsFor(mode).some(x=>x.id === media.model && x.available !== false)){
+    selectedModelByMode[mode] = media.model;
+    renderModelOptions(); refreshModelBase();
+  }
+  if(mode === 'image'){
+    if(media.aspect_ratio) mediaOpts.image.aspect = media.aspect_ratio;
+    if(media.count) mediaOpts.image.count = media.count;
+    mediaOpts.image.resolution = media.resolution || '';
+    mediaOpts.image.transparent = !!media.transparent_background;
+  } else {
+    if(media.aspect_ratio) mediaOpts.video.aspect = media.aspect_ratio;
+    if(media.duration) mediaOpts.video.duration = media.duration;
+    mediaOpts.video.resolution = media.resolution || '';
+    if(media.audio != null) mediaOpts.video.audio = !!media.audio;
+  }
+  renderMediaOptions();
+  clearAttachment();
+  if(media.source_url){ attachUrl.value = media.source_url; refreshUrlChip(); }
+  syncModeUI();
+  input.value = media.prompt || '';
+  autoGrow(); syncComposer();
+  send();
+}
+function resumeVideoJob(i){
+  const m = history[i];
+  if(m && m.media && m.media.job_id){
+    m.media.poll_note = '';
+    saveHistory(); render();
+    pollVideoJob(m.media.job_id);
+  }
+}
+
+async function mediaApi(path, body){
+  const res = await fetch(path, {method:'POST', headers: headers(), body: JSON.stringify(body)});
+  let j = null;
+  try{ j = await res.json(); }catch(e){}
+  if(!res.ok){
+    const detail = (j && j.error && j.error.message)
+      || (j && typeof j.detail === 'string' && j.detail)
+      || (j && j.message) || res.statusText || ('HTTP ' + res.status);
+    throw new Error(detail + ' (HTTP ' + res.status + ')'
+      + (keyInput.value.trim() ? '' : ' — no API key set; add one in the sidebar if auth is on.'));
+  }
+  return j || {};
+}
+async function getMediaAttachment(){
+  const file = attachFile.files && attachFile.files[0];
+  const url = attachUrl.value.trim();
+  if(file){
+    if(!(file.type || '').startsWith('image/')){
+      return {error:'In ' + (mode === 'image' ? 'Create image' : 'Create video') + ' mode the attachment has to be an image — '
+        + file.name + ' is not one. Switch to Chat to ask about PDFs, audio or code.'};
+    }
+    return {value: await readFileAsDataURL(file), label:'Attached image: ' + file.name, source_url:''};
+  }
+  if(url) return {value:url, label:'Attached image URL: ' + url, source_url: /^https?:\/\//i.test(url) ? url : ''};
+  return null;
+}
+function pushMediaFailure(kind, prompt, opts, model, message, sourceUrl){
+  history.push({role:'assistant',
+    content: (kind === 'video' ? 'Video' : 'Image') + ' generation failed: ' + message,
+    media: Object.assign({kind:kind, status:'failed', prompt:prompt, model:model,
+      urls:[], error:message, source_url:sourceUrl || ''}, opts)});
+  saveHistory(); render();
+}
+async function sendMedia(){
+  if(streaming || videoLocked()) return;
+  const prompt = input.value.trim();
+  if(!prompt) return;
+  let attachment = null;
+  try{ attachment = await getMediaAttachment(); }
+  catch(e){ showError('Could not read the attached image — ' + (e && e.message ? e.message : e)); return; }
+  if(attachment && attachment.error){ showError(attachment.error); return; }
+  const kind = mode;
+  const model = modelSelect.value;
+  const opts = kind === 'image'
+    ? {aspect_ratio:mediaOpts.image.aspect, count:mediaOpts.image.count,
+       resolution:mediaOpts.image.resolution || '', transparent_background:!!mediaOpts.image.transparent}
+    : {aspect_ratio:mediaOpts.video.aspect, duration:Number(mediaOpts.video.duration),
+       resolution:mediaOpts.video.resolution || '', audio:!!mediaOpts.video.audio};
+  history.push({role:'user',
+    content: attachment ? (prompt + '\n[' + attachment.label + ']') : prompt,
+    media_request: Object.assign({kind:kind, model:model, edited:!!attachment}, opts)});
+  input.value = '';
+  clearAttachment();
+  document.getElementById('chatSearch').value = '';
+  render(); saveHistory(); renderSidebar();
+  autoGrow(); syncComposer();
+  if(kind === 'image') await generateImages(prompt, attachment, opts, model);
+  else await startVideoJob(prompt, attachment, opts, model);
+}
+async function generateImages(prompt, attachment, opts, model){
+  streaming = true; syncComposer();
+  const bubble = document.createElement('div');
+  bubble.className = 'msg assistant streaming';
+  const ratio = String(opts.aspect_ratio || '1:1').replace(':', ' / ');
+  bubble.innerHTML = '<div class="avatar">' + spark() + '</div><div class="msg-body">'
+    + '<div class="typing" role="status"><span>' + (attachment ? 'Editing your image' : 'Creating your image')
+    + (opts.count > 1 ? 's' : '') + ' with ' + esc(model) + '</span><span class="dots"><i></i><i></i><i></i></span></div>'
+    + '<div class="gallery' + (opts.count > 1 ? ' multi' : '') + '" style="margin-top:12px">'
+    + Array.from({length: Math.min(opts.count, 4)}, ()=>
+        '<div class="shimmer" style="aspect-ratio:' + esc(ratio) + '">' + spark('spark-spin') + '</div>').join('')
+    + '</div></div>';
+  messagesEl.appendChild(bubble);
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+  try{
+    const body = {model:model, prompt:prompt, n:opts.count, aspect_ratio:opts.aspect_ratio,
+      response_format:'url', transparent_background:opts.transparent_background,
+      auto_fallback:!!mediaOpts.auto_fallback};
+    if(opts.resolution) body.resolution = opts.resolution;
+    if(attachment) body.images = [attachment.value];
+    const j = await mediaApi(attachment ? '/v1/images/edits' : '/v1/images/generations', body);
+    const urls = (Array.isArray(j.data) ? j.data : []).map(d=>
+      safeMediaUrl(d && d.url) || (d && d.b64_json ? 'data:image/png;base64,' + d.b64_json : null)).filter(Boolean);
+    bubble.remove();
+    if(!urls.length){
+      throw new Error((j.text ? String(j.text) + ' ' : '')
+        + 'No image came back. The signed-in account may have hit its image limit, or this model needs a paid plan — check Accounts in the dashboard.');
+    }
+    const used = j.model || model;
+    history.push({role:'assistant',
+      content: ((j.text ? String(j.text) + '\n\n' : '')
+        + 'Generated ' + urls.length + (urls.length === 1 ? ' image' : ' images') + ' with ' + used + ' for: ' + prompt
+        + '\n' + urls.filter(u=>/^https?:/i.test(u)).join('\n')).trim(),
+      media: Object.assign({kind:'image', status:'succeeded', prompt:prompt, model:used,
+        requested_model:model, urls:urls, text:String(j.text || ''), edited:!!attachment,
+        source_url: attachment ? attachment.source_url : '', fallback:j.fallback || null,
+        created_ms:Date.now()}, opts)});
+    saveHistory(); render();
+  }catch(e){
+    bubble.remove();
+    pushMediaFailure('image', prompt, opts, model,
+      String(e && e.message ? e.message : e), attachment ? attachment.source_url : '');
+  }finally{
+    streaming = false; syncComposer(); input.focus();
+  }
+}
+async function startVideoJob(prompt, attachment, opts, model){
+  streaming = true; syncComposer();
+  try{
+    const body = {model:model, prompt:prompt, duration:opts.duration, aspect_ratio:opts.aspect_ratio,
+      audio:opts.audio, wait:false, auto_fallback:!!mediaOpts.auto_fallback};
+    if(opts.resolution) body.resolution = opts.resolution;
+    if(attachment) body.image = attachment.value;
+    const job = await mediaApi('/v1/videos/generations', body);
+    if(!job.id && !(Array.isArray(job.data) && job.data.length)){
+      throw new Error('The gateway did not return a video job id.');
+    }
+    const media = Object.assign({kind:'video', status:job.status || 'queued', prompt:prompt,
+      model:job.model || model, requested_model:model, job_id:job.id || '', urls:[],
+      text:String(job.text || ''), error:'', edited:!!attachment,
+      source_url: attachment ? attachment.source_url : '', fallback:job.fallback || null,
+      created_ms: epochMs(job.created_at)}, opts);
+    history.push({role:'assistant', content:'Creating a video with ' + media.model + ' for: ' + prompt,
+      media:media});
+    saveHistory(); render();
+    if(job.id && (media.status === 'queued' || media.status === 'running')) pollVideoJob(job.id);
+    else if(job.id) applyVideoJob(job);
+  }catch(e){
+    pushMediaFailure('video', prompt, opts, model,
+      String(e && e.message ? e.message : e), attachment ? attachment.source_url : '');
+  }finally{
+    streaming = false; syncComposer(); input.focus();
+  }
+}
+function epochMs(value){
+  const n = Number(value);
+  if(!n) return Date.now();
+  return n < 100000000000 ? n * 1000 : n;   /* epoch seconds or milliseconds */
+}
+function findJobMessage(jobId){
+  const here = history.find(m=>m.media && m.media.job_id === jobId);
+  if(here) return {message:here, current:true};
+  for(const c of conversations){
+    const m = c.history.find(x=>x.media && x.media.job_id === jobId);
+    if(m) return {message:m, current:false};
+  }
+  return null;
+}
+function applyVideoJob(job){
+  const found = findJobMessage(job.id);
+  if(!found) return true;
+  const m = found.message, media = m.media;
+  const before = media.status;
+  media.status = job.status || media.status;
+  if(job.model) media.model = job.model;
+  if(job.fallback) media.fallback = job.fallback;
+  if(job.text != null) media.text = String(job.text || '');
+  if(media.status === 'succeeded'){
+    media.urls = (Array.isArray(job.data) ? job.data : []).map(d=>safeMediaUrl(d && d.url)).filter(Boolean);
+    media.poll_note = '';
+    m.content = ((media.text ? media.text + '\n\n' : '')
+      + 'Generated a video with ' + media.model + ' for: ' + media.prompt
+      + '\n' + media.urls.join('\n')).trim();
+    if(!media.urls.length){
+      media.status = 'failed';
+      media.error = 'The job finished but returned no video link. Try again — if it repeats, check the account in the dashboard.';
+    }
+  } else if(media.status === 'failed'){
+    media.error = (job.error && job.error.message) || job.message
+      || 'Video generation failed upstream. Omni needs a paid Google AI plan, and Veo may not be reachable through Gemini Web.';
+    media.poll_note = '';
+    m.content = 'Video generation failed: ' + media.error;
+  }
+  if(found.current) saveHistory(); else persistConversations();
+  const terminal = media.status === 'succeeded' || media.status === 'failed';
+  if(found.current && !streaming && (terminal || before !== media.status)) render();
+  if(terminal && media.status === 'succeeded') toast('Your video is ready');
+  return terminal;
+}
+const activePolls = {};
+function ensureVideoPolls(){
+  history.forEach(m=>{
+    if(m.media && m.media.kind === 'video' && m.media.job_id
+        && (m.media.status === 'queued' || m.media.status === 'running') && !m.media.poll_note){
+      pollVideoJob(m.media.job_id);
+    }
+  });
+}
+async function pollVideoJob(jobId){
+  if(!jobId || activePolls[jobId]) return;
+  activePolls[jobId] = true;
+  const started = Date.now();
+  let failures = 0, first = true;
+  try{
+    while(Date.now() - started < 20 * 60 * 1000){
+      if(!first) await new Promise(r=>setTimeout(r, 5000));
+      first = false;
+      let job = null;
+      try{
+        const res = await fetch('/v1/videos/' + encodeURIComponent(jobId), {headers: headers()});
+        if(res.status === 404){
+          applyVideoJob({id:jobId, status:'failed',
+            error:{message:'This video job is no longer on the gateway (it may have been cleaned up, or the server restarted with a fresh data folder).'}});
+          return;
+        }
+        if(!res.ok) throw new Error('HTTP ' + res.status);
+        job = await res.json();
+        failures = 0;
+      }catch(e){
+        failures++;
+        if(failures >= 6){
+          const found = findJobMessage(jobId);
+          if(found){
+            found.message.media.poll_note = 'Could not reach the gateway to check this job — is the server still running?';
+            if(found.current){ saveHistory(); if(!streaming) render(); } else persistConversations();
+          }
+          return;
+        }
+        continue;
+      }
+      if(applyVideoJob(job)) return;
+    }
+    const found = findJobMessage(jobId);
+    if(found && (found.message.media.status === 'queued' || found.message.media.status === 'running')){
+      found.message.media.poll_note = 'Still running after 20 minutes of checking. The job itself is not cancelled — check again whenever.';
+      if(found.current){ saveHistory(); if(!streaming) render(); } else persistConversations();
+    }
+  }finally{
+    delete activePolls[jobId];
+  }
+}
+setInterval(()=>{
+  document.querySelectorAll('[data-job-since]').forEach(el=>{
+    const secs = Math.max(0, Math.floor((Date.now() - Number(el.getAttribute('data-job-since'))) / 1000));
+    el.textContent = Math.floor(secs / 60) + ':' + String(secs % 60).padStart(2, '0');
+  });
+}, 1000);
+
+/* ---------- welcome / messages ---------- */
+const SUGGESTIONS = [
+  {icon:'bulb', tone:'blue', title:'Explain something', text:'A hard idea, made simple — with one good example.',
+   prompt:'Explain how large language models actually predict the next token, simply, with one concrete example and one common misconception.', send:true},
+  {icon:'code', tone:'violet', title:'Write code', text:'A working script first, then the trade-offs.',
+   prompt:'Write a small Python script that watches a folder on Windows and renames new screenshots by date. Code first, then how to run it.', send:true},
+  {icon:'globe', tone:'teal', title:'Summarise a URL', text:'Paste a link and get the points that matter.',
+   prompt:'Use your skills to fetch and summarise this URL — key points, numbers and anything surprising: ', send:false},
+  {icon:'image', tone:'violet', title:'Create an image', text:'Nano Banana 3 — posters, products, transparent cut-outs.',
+   mode:'image', prompt:'A cinematic product photo of a faceted glass crystal wearing sunglasses on a dark desk, blue to violet to teal rim light, shallow depth of field', send:false},
+  {icon:'video', tone:'teal', title:'Create a video', text:'Gemini Omni, with sound — describe the shot.',
+   mode:'video', prompt:'Slow drone push-in over a monsoon-soaked Mumbai street at dusk, neon reflections in the puddles, a train crossing a bridge in the distance, natural city audio', send:false},
+  {icon:'team', tone:'violet', title:'Delegate research', text:'Split a big question across subagents.',
+   prompt:'Delegate this to subagents and bring me one clear answer with sources: what is the best way to run a local LLM on a phone in 2026?', send:true}
+];
+function welcomeHtml(){
+  const copy = {
+    chat: {h:'How can <span class="grad-text">Gemini</span> help?',
+      lede:'Ask anything — replies stream in live, through your own Gemweb2api gateway. Attach images, video, PDFs, audio or code, or let the model reach for its skills.',
+      verb:'Chatting with', tail:' · 1,048,576-token context'},
+    image: {h:'What will you <span class="grad-text">create</span>?',
+      lede:'Describe it and Nano Banana paints it — or attach an image and say what should change. Precision edits, transparent backgrounds, up to ten at once on Pro.',
+      verb:'Creating with', tail:''},
+    video: {h:'Lights, camera, <span class="grad-text">Gemini</span>.',
+      lede:'Describe the shot — movement, light, sound — and Omni renders it in the background. Add a reference image if you know how it should start.',
+      verb:'Filming with', tail:''}
+  }[mode];
+  return '<section class="welcome">'
+    + spark('welcome-spark')
+    + '<h2>' + copy.h + '</h2>'
+    + '<p class="lede">' + copy.lede + '</p>'
+    + '<span class="model-hint"><span class="dot"></span>' + copy.verb + ' <b id="welcomeModel">'
+    + esc(modelSelect.value || MODE_DEFAULTS[mode]) + '</b>' + copy.tail + '</span>'
+    + '<div class="suggestions">'
+    + SUGGESTIONS.map((s, i)=>
+        '<button class="suggestion" onclick="useSuggestion(' + i + ')">'
+        + '<span class="sug-ic ' + s.tone + '">' + ICONS[s.icon] + '</span>'
+        + '<span><span class="sug-title" style="display:block">' + esc(s.title) + '</span>'
+        + '<span class="sug-text" style="display:block;margin-top:3px">' + esc(s.text) + '</span></span></button>'
+      ).join('')
+    + '</div></section>';
+}
+function useSuggestion(i){
+  const s = SUGGESTIONS[i];
+  if(!s || streaming) return;
+  if(s.mode && s.mode !== mode) setMode(s.mode);
+  else if(!s.mode && mode !== 'chat') setMode('chat');
+  if(videoLocked()) return;
+  input.value = s.prompt;
+  autoGrow(); syncComposer(); input.focus();
+  if(s.send) send();
+  else input.setSelectionRange(input.value.length, input.value.length);
+}
+function messageActions(m, i, lastUser, lastAssistant){
+  let html = '<div class="actions">'
+    + '<button onclick="copyMessage(' + i + ')" aria-label="Copy this message">' + ICONS.copy + 'Copy</button>';
+  if(m.role === 'assistant' && i === lastAssistant && !m.media){
+    html += '<button onclick="regenerate()" aria-label="Regenerate this reply">' + ICONS.redo + 'Regenerate</button>';
+  }
+  if(m.role === 'user' && i === lastUser){
+    html += '<button onclick="editLast()" aria-label="Edit this message">' + ICONS.pencil + 'Edit</button>';
+  }
+  return html + '</div>';
+}
+function messageHtml(m, i, lastUser, lastAssistant){
+  if(m.role === 'user'){
+    const raw = String(m.content || '');
+    const tag = raw.match(/\n\[(Attached [^\]]*)\]$/);
+    const text = tag ? raw.slice(0, tag.index) : raw;
+    const req = m.media_request;
+    const reqTag = req ? '<span class="req-tag" style="display:flex;width:fit-content">'
+      + (req.kind === 'video' ? ICONS.video + 'Create video' : ICONS.image + (req.edited ? 'Edit image' : 'Create image'))
+      + esc([req.model, req.aspect_ratio, req.kind === 'video' && req.duration ? req.duration + 's' : '',
+             req.kind === 'image' && req.count > 1 ? req.count + ' images' : '', req.resolution || '']
+            .filter(Boolean).map(x=>' · ' + x).join('')) + '</span>' : '';
+    return '<div class="msg user"><div class="user-bubble">' + reqTag + esc(text)
+      + (tag ? '<span class="attach-tag" style="display:flex;width:fit-content">' + ICONS.clip + esc(tag[1]) + '</span>' : '')
+      + '</div>' + messageActions(m, i, lastUser, lastAssistant) + '</div>';
+  }
+  return '<div class="msg assistant"><div class="avatar">' + spark() + '</div>'
+    + '<div class="msg-body">' + (m.media ? mediaMessageHtml(m, i)
+        : '<div class="md">' + mdToHtml(m.content) + '</div>')
+    + messageActions(m, i, lastUser, lastAssistant) + '</div></div>';
+}
 function render(){
   const q = (document.getElementById('chatSearch').value || '').trim().toLowerCase();
   const chars = history.reduce((n,m)=>n + String(m.content||'').length, 0)
     + (document.getElementById('systemPrompt').value || '').length;
   const tokens = Math.max(0, Math.round(chars / 4));
+  const pct = tokens / 10485.76;
+  const pill = document.getElementById('tokenPill');
+  pill.classList.toggle('show', !!history.length && mode === 'chat');
+  pill.title = history.length
+    ? ('About ' + tokens.toLocaleString() + ' tokens of 1,048,576 (' + pct.toFixed(1) + '% of the context window), system prompt included')
+    : '';
   document.getElementById('tokenEstimate').textContent = history.length
-    ? ('~' + tokens.toLocaleString() + ' tokens of 1,048,576 (' + (tokens/10485.76).toFixed(1) + '%)') : '';
-  if(!history.length){ messagesEl.innerHTML = '<div class="empty">Ask anything — replies stream in live.</div>'; return; }
+    ? ('~' + tokens.toLocaleString() + ' tokens · ' + pct.toFixed(1) + '%') : '';
+  document.getElementById('tokenFill').style.width =
+    (history.length ? Math.min(100, Math.max(pct, 2)) : 0) + '%';
+  renderSidebar();
+  if(!history.length){ messagesEl.innerHTML = welcomeHtml(); return; }
+  let lastUser = -1, lastAssistant = -1;
+  history.forEach((m, i)=>{ if(m.role === 'user') lastUser = i; if(m.role === 'assistant') lastAssistant = i; });
   const shown = history.map((m,i)=>({m:m, i:i}))
     .filter(x=>!q || String(x.m.content||'').toLowerCase().includes(q));
-  messagesEl.innerHTML = shown.length ? shown.map(x=>
-    '<div class="msg '+x.m.role+'"><div class="role">'+esc(x.m.role)+'</div>'+esc(x.m.content)
-    + '<div class="actions"><button class="ghost" onclick="copyMessage('+x.i+')" aria-label="Copy this message">Copy</button></div></div>'
-  ).join('') : '<div class="empty">No messages match that search.</div>';
+  messagesEl.innerHTML = shown.length
+    ? shown.map(x=>messageHtml(x.m, x.i, lastUser, lastAssistant)).join('')
+    : '<div class="empty">No messages in this conversation match that search.<br><span style="color:var(--faint);font-size:12.5px">Matching chats are still listed in the sidebar — press Esc to clear.</span></div>';
   if(!q) messagesEl.scrollTop = messagesEl.scrollHeight;
+  ensureVideoPolls();
 }
 async function copyMessage(i){
-  try{ await navigator.clipboard.writeText(String((history[i]||{}).content || '')); }
+  try{ await navigator.clipboard.writeText(String((history[i]||{}).content || '')); toast('Message copied'); }
   catch(e){ showError('Copy was blocked by the browser.'); }
 }
 function regenerate(){
   if(streaming) return;
+  const tail = history[history.length - 1];
+  if(tail && tail.media && tail.media.status !== 'queued' && tail.media.status !== 'running'){
+    regenerateMedia(history.length - 1); return;
+  }
   while(history.length && history[history.length-1].role === 'assistant') history.pop();
   const last = history.pop();
   if(!last || last.role !== 'user'){ if(last) history.push(last); return; }
   saveHistory(); render();
   input.value = String(last.content || '').replace(/\n\[Attached [^\]]*\]$/, '');
+  autoGrow(); syncComposer();
   send();
 }
 function editLast(){
@@ -6167,7 +13074,8 @@ function editLast(){
   const text = String(history[i].content || '').replace(/\n\[Attached [^\]]*\]$/, '');
   history = history.slice(0, i);
   saveHistory(); render();
-  input.value = text; input.focus();
+  input.value = text; autoGrow(); syncComposer(); input.focus();
+  input.setSelectionRange(input.value.length, input.value.length);
 }
 function exportChat(){
   const bundle = {format:'gemini-web2api-chat', format_version:1,
@@ -6176,22 +13084,51 @@ function exportChat(){
   const url = URL.createObjectURL(new Blob([JSON.stringify(bundle, null, 2)], {type:'application/json'}));
   const a = document.createElement('a'); a.href = url;
   a.download = 'gemini-web2api-chat.json'; a.click(); URL.revokeObjectURL(url);
+  toast('Conversation exported');
 }
 async function importChat(file){
   try{
     const data = JSON.parse(await file.text());
     const rows = Array.isArray(data) ? data : data.history;
     if(!Array.isArray(rows)) throw new Error('no history list in that file');
+    if(history.length) saveHistory();
+    activeId = null; /* an import lands as its own chat, never over the open one */
     history = rows.filter(m=>m && (m.role==='user' || m.role==='assistant')
-      && typeof m.content === 'string').slice(-200);
+      && typeof m.content === 'string')
+      .map(m=>({role:m.role, content:m.content,
+        media: (m.media && typeof m.media === 'object') ? m.media : undefined,
+        media_request: (m.media_request && typeof m.media_request === 'object') ? m.media_request : undefined}))
+      .slice(-200);
     if(data.system_prompt) setSystemPrompt(String(data.system_prompt));
-    saveHistory(); render();
+    saveHistory(); render(); closeDrawer(); toast('Conversation imported');
   }catch(e){ showError('Could not import that chat — ' + (e && e.message ? e.message : e)); }
+}
+
+/* ---------- system prompt, presets, theme ---------- */
+function refreshSystemDot(){
+  document.getElementById('systemDot').style.display =
+    document.getElementById('systemPrompt').value.trim() ? 'block' : 'none';
 }
 function setSystemPrompt(text){
   document.getElementById('systemPrompt').value = text;
   localStorage.setItem('gw2a_system_prompt', text);
+  refreshSystemDot();
 }
+function toggleSystemPanel(event){
+  if(event) event.stopPropagation();
+  const p = document.getElementById('systemPanel');
+  const open = p.classList.toggle('open');
+  document.getElementById('systemBtn').setAttribute('aria-expanded', open ? 'true' : 'false');
+  if(open) document.getElementById('systemPrompt').focus();
+}
+function closeSystemPanel(){
+  document.getElementById('systemPanel').classList.remove('open');
+  document.getElementById('systemBtn').setAttribute('aria-expanded', 'false');
+}
+document.addEventListener('click', (e)=>{
+  const p = document.getElementById('systemPanel');
+  if(p.classList.contains('open') && !p.contains(e.target)) closeSystemPanel();
+});
 const BUILTIN_PRESETS = [
   {name:'Default (none)', system_prompt:''},
   {name:'Concise', system_prompt:'Answer briefly and directly. No preamble, no filler.'},
@@ -6203,13 +13140,15 @@ function userPresets(){
 }
 function refreshPresets(){
   const all = BUILTIN_PRESETS.concat(userPresets());
-  document.getElementById('presetSelect').innerHTML =
-    all.map((p,i)=>'<option value="'+i+'">'+esc(p.name)+'</option>').join('');
+  const select = document.getElementById('presetSelect');
+  const keep = select.value; /* rebuilding the options must not reset the choice */
+  select.innerHTML = all.map((p,i)=>'<option value="'+i+'">'+esc(p.name)+'</option>').join('');
+  if(keep !== '' && Number(keep) < all.length) select.value = keep;
   return all;
 }
 function applyPreset(){
   const p = refreshPresets()[Number(document.getElementById('presetSelect').value)];
-  if(p){ setSystemPrompt(p.system_prompt || ''); render(); }
+  if(p){ setSystemPrompt(p.system_prompt || ''); render(); toast('Preset applied: ' + p.name); }
 }
 function savePreset(){
   const name = prompt('Preset name?'); if(!name) return;
@@ -6217,31 +13156,104 @@ function savePreset(){
   rows.push({name:name.slice(0,80), system_prompt:document.getElementById('systemPrompt').value});
   localStorage.setItem('gw2a_presets', JSON.stringify(rows.slice(-50)));
   refreshPresets();
+  document.getElementById('presetSelect').value = String(BUILTIN_PRESETS.length + rows.slice(-50).length - 1);
+  toast('Preset saved');
 }
 function deletePreset(){
   const all = refreshPresets();
   const p = all[Number(document.getElementById('presetSelect').value)];
-  if(!p || BUILTIN_PRESETS.some(b=>b.name===p.name)) return;
+  if(!p || BUILTIN_PRESETS.some(b=>b.name===p.name)){ toast('Built-in presets stay put'); return; }
   localStorage.setItem('gw2a_presets', JSON.stringify(userPresets().filter(x=>x.name!==p.name)));
-  refreshPresets();
+  document.getElementById('presetSelect').value = '0';
+  refreshPresets(); toast('Preset deleted');
 }
 function applyTheme(theme){
-  document.body.classList.toggle('light', theme === 'light');
-  document.getElementById('themeBtn').textContent = theme === 'light' ? 'Dark' : 'Light';
+  document.documentElement.setAttribute('data-theme', theme);
+  document.getElementById('themeLabel').textContent = theme === 'light' ? 'Dark' : 'Light';
   localStorage.setItem('gw2a_theme', theme);
 }
 function toggleTheme(){
-  applyTheme(document.body.classList.contains('light') ? 'dark' : 'light');
+  applyTheme(document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light');
 }
-function saveHistory(){ try{ localStorage.setItem(HIST, JSON.stringify(history.slice(-50))); }catch(e){} }
-function clearChat(){ if(!confirm('Clear this conversation?')) return; history = []; saveHistory(); render(); }
+function clearChat(){
+  if(streaming || !history.length) return;
+  if(!confirm('Clear this conversation?')) return;
+  history = []; saveHistory(); render(); closeDrawer(); input.focus();
+}
+
+/* ---------- composer & attachments ---------- */
+function autoGrow(){
+  input.style.height = 'auto';
+  input.style.height = Math.min(input.scrollHeight, 208) + 'px';
+  input.style.overflowY = input.scrollHeight > 208 ? 'auto' : 'hidden';
+}
+function syncComposer(){ sendBtn.disabled = streaming || !input.value.trim(); }
+input.addEventListener('input', ()=>{ autoGrow(); syncComposer(); });
+function fileKindLabel(name, type){
+  const n = String(name || '').toLowerCase();
+  if(String(type || '').startsWith('image/')) return 'Image';
+  if(String(type || '').startsWith('video/') || isVideoTarget(n)) return 'Video';
+  if(String(type || '').startsWith('audio/')) return 'Audio';
+  if(n.endsWith('.pdf')) return 'PDF document';
+  return 'Text / code file';
+}
+function showAttachChip(name, kind, thumbHtml){
+  document.getElementById('attachThumb').innerHTML = thumbHtml;
+  attachName.textContent = name;
+  attachName.title = name;
+  document.getElementById('attachKind').textContent = kind + ' · sent with your next message';
+  document.getElementById('attachChip').classList.add('show');
+}
+function hideAttachChip(){
+  document.getElementById('attachChip').classList.remove('show');
+  document.getElementById('attachThumb').innerHTML = '';
+  attachName.textContent = '';
+  if(thumbUrl){ URL.revokeObjectURL(thumbUrl); thumbUrl = null; }
+}
+function clearAttachment(){
+  attachFile.value = ''; attachUrl.value = '';
+  hideAttachChip(); closeUrlPanel();
+  document.getElementById('attachBtn').classList.remove('on');
+  syncModeUI();
+}
+function toggleUrlPanel(){
+  const p = document.getElementById('urlPanel');
+  const open = p.classList.toggle('open');
+  document.getElementById('urlBtn').classList.toggle('on', open || !!attachUrl.value.trim());
+  if(open) attachUrl.focus();
+}
+function closeUrlPanel(){
+  document.getElementById('urlPanel').classList.remove('open');
+  document.getElementById('urlBtn').classList.toggle('on', !!attachUrl.value.trim());
+}
 attachFile.addEventListener('change', ()=>{
   const f = attachFile.files && attachFile.files[0];
-  attachName.textContent = f ? ('Attached: ' + f.name + ' (' + (f.type || 'file') + ')') : '';
-  if(f) attachUrl.value = '';
+  if(!f){ hideAttachChip(); return; }
+  attachUrl.value = ''; closeUrlPanel();
+  hideAttachChip();
+  let thumb = ICONS.file;
+  if((f.type || '').startsWith('image/')){
+    thumbUrl = URL.createObjectURL(f);
+    thumb = '<img alt="" src="' + thumbUrl + '">';
+  }
+  const size = f.size > 1048576 ? (f.size / 1048576).toFixed(1) + ' MB'
+    : f.size > 1024 ? Math.round(f.size / 1024) + ' KB' : f.size + ' B';
+  showAttachChip(f.name, fileKindLabel(f.name, f.type) + ' · ' + size, thumb);
+  document.getElementById('attachBtn').classList.add('on');
+  syncModeUI();
+  input.focus();
 });
-attachUrl.addEventListener('input', ()=>{
-  if(attachUrl.value.trim()){ attachFile.value = ''; attachName.textContent = ''; }
+function refreshUrlChip(){
+  const url = attachUrl.value.trim();
+  if(url){ attachFile.value = ''; document.getElementById('attachBtn').classList.remove('on'); }
+  if(!url){ hideAttachChip(); return; }
+  let name = url;
+  try{ name = decodeURIComponent(url.split('?')[0].split('/').filter(Boolean).pop() || url); }catch(e){}
+  showAttachChip(name, fileKindLabel(url.split('?')[0], '') + ' from a URL', ICONS.link);
+}
+attachUrl.addEventListener('input', ()=>{ refreshUrlChip(); syncModeUI(); });
+attachUrl.addEventListener('keydown', (e)=>{
+  if(e.key === 'Enter'){ e.preventDefault(); closeUrlPanel(); input.focus(); }
 });
 function readFileAsDataURL(file){
   return new Promise((resolve, reject)=>{
@@ -6293,36 +13305,70 @@ async function buildUserMessage(text){
   return {message: {role:'user', content: text}, label: null};
 }
 async function loadModels(){
-  let ids = [];
+  let rows = [];
+  const planPromise = loadPlan();   /* /v1/plan, in parallel; failure = unknown */
   try{
     const r = await fetch('/v1/models', {headers: headers()});
-    if(r.ok){ const j = await r.json(); ids = (j.data||[]).map(m=>m.id); modelBaseUrls = {}; (j.data||[]).forEach(m=>{ if(m.base_url) modelBaseUrls[m.id] = m.base_url; }); }
-  }catch(e){ /* offline / unauthorised: fall back to the Gemini 4 list */ }
-  if(!ids.length) ids = PREFERRED.slice();
-  ids.sort((a,b)=>{
-    const ia = PREFERRED.indexOf(a), ib = PREFERRED.indexOf(b);
-    if(ia>=0 || ib>=0) return (ia<0?99:ia) - (ib<0?99:ib);
-    return a.localeCompare(b);
+    if(r.ok){ const j = await r.json(); rows = (j.data || []).filter(m=>m && m.id); }
+  }catch(e){ /* offline / unauthorised: fall back to the known registry */ }
+  await planPromise;
+  if(!rows.length) rows = FALLBACK_MODELS.slice();
+  /* An older gateway may not list media kinds yet — keep the modes usable
+     with the known registry; the endpoints will answer honestly. */
+  ['chat','image','video'].forEach(kind=>{
+    if(!rows.some(m=>modelKind(m) === kind)){
+      rows = rows.concat(FALLBACK_MODELS.filter(m=>m.kind === kind));
+    }
   });
-  const prev = modelSelect.value;
-  modelSelect.innerHTML = ids.map(id=>'<option value="'+esc(id)+'">'+esc(id)+'</option>').join('');
-  modelSelect.value = ids.includes(prev) ? prev : 'gemini-4-neon';
+  allModels = rows;
+  modelBaseUrls = {};
+  rows.forEach(m=>{ if(m.base_url) modelBaseUrls[m.id] = m.base_url; });
+  renderModelOptions();
   refreshModelBase();
+  renderMediaOptions();
+  syncModeUI();
 }
 function refreshModelBase(){
   const base = modelBaseUrls[modelSelect.value] || '';
-  modelBaseEl.textContent = base ? ('Base URL: ' + base + '  ·  model: ' + modelSelect.value) : '';
+  modelBaseEl.textContent = base;
+  const chip = document.getElementById('baseChip');
+  chip.classList.toggle('show', !!base);
+  chip.title = base ? ('Base URL: ' + base + '  ·  model: ' + modelSelect.value) : '';
+  const hint = document.getElementById('welcomeModel');
+  if(hint) hint.textContent = modelSelect.value;
 }
-modelSelect.addEventListener('change', refreshModelBase);
+async function copyModelBase(){
+  const base = modelBaseUrls[modelSelect.value] || modelBaseEl.textContent;
+  if(!base) return;
+  try{ await navigator.clipboard.writeText(base); toast('Base URL copied'); }
+  catch(e){ showError('Copy was blocked by the browser.'); }
+}
+modelSelect.addEventListener('change', ()=>{
+  selectedModelByMode[mode] = modelSelect.value;
+  modelSelect.title = modelSelect.value;
+  refreshModelBase();
+  renderMediaOptions();
+});
 function showError(text){
+  const welcome = messagesEl.querySelector('.welcome');
+  if(welcome && history.length) welcome.remove();
   const div = document.createElement('div');
   div.className = 'msg error';
-  div.innerHTML = '<div class="role">error</div>' + esc(text);
+  div.setAttribute('role', 'alert');
+  div.innerHTML = ICONS.alert + '<div><div class="err-title">Something went wrong</div>' + esc(text) + '</div>';
   messagesEl.appendChild(div);
   messagesEl.scrollTop = messagesEl.scrollHeight;
 }
+function withStreamCursor(html){
+  const cursor = '<span class="stream-cursor" aria-hidden="true"></span>';
+  /* Keep the cursor on the last text line rather than under the block. */
+  return /<\/(p|li|h[1-6]|td)>$/.test(html)
+    ? html.replace(/<\/(p|li|h[1-6]|td)>$/, cursor + '</$1>')
+    : html + cursor;
+}
 async function send(){
   if(streaming) return;
+  if(mode !== 'chat') return sendMedia();
   const text = input.value.trim();
   if(!text) return;
   let userMsg, label;
@@ -6337,23 +13383,36 @@ async function send(){
   // call below carries the real attachment for this turn only.
   history.push({role:'user', content: label ? (text + '\n[' + label + ']') : text});
   input.value = '';
-  attachFile.value = ''; attachUrl.value = ''; attachName.textContent = '';
-  render(); saveHistory();
-  streaming = true; sendBtn.disabled = true;
+  clearAttachment();
+  document.getElementById('chatSearch').value = '';
+  render(); saveHistory(); renderSidebar();
+  streaming = true; autoGrow(); syncComposer();
   const bubble = document.createElement('div');
   bubble.className = 'msg assistant streaming';
-  bubble.innerHTML = '<div class="role">assistant</div><span></span>';
+  bubble.innerHTML = '<div class="avatar">' + spark() + '</div><div class="msg-body">'
+    + '<div class="typing" role="status" aria-label="Gemini is thinking">' + spark('spark-spin')
+    + '<span>Gemini is thinking</span><span class="dots"><i></i><i></i><i></i></span></div>'
+    + '<div class="md" style="display:none"></div></div>';
   messagesEl.appendChild(bubble);
   messagesEl.scrollTop = messagesEl.scrollHeight;
-  const span = bubble.querySelector('span');
+  const typing = bubble.querySelector('.typing');
+  const body = bubble.querySelector('.md');
   let full = '';
+  let frame = null;
+  function paint(){
+    frame = null;
+    if(typing) typing.remove();
+    body.style.display = '';
+    body.innerHTML = withStreamCursor(mdToHtml(full));
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+  }
   try{
     const res = await fetch('/v1/chat/completions', {
       method:'POST', headers: headers(),
       body: JSON.stringify({model: modelSelect.value,
         messages: (document.getElementById('systemPrompt').value.trim()
           ? [{role:'system', content: document.getElementById('systemPrompt').value.trim()}] : [])
-          .concat(history.slice(0, -1), [userMsg]), stream: true}),
+          .concat(history.slice(0, -1).map(m=>({role:m.role, content:m.content})), [userMsg]), stream: true}),
     });
     if(!res.ok){
       let detail = res.statusText;
@@ -6379,40 +13438,67 @@ async function send(){
           try{ j = JSON.parse(data); }catch(e){ continue; }
           if(j.error) throw new Error(j.error.message || 'Upstream error');
           const d = j.choices && j.choices[0] && j.choices[0].delta;
-          if(d && d.content){ full += d.content; span.textContent = full; messagesEl.scrollTop = messagesEl.scrollHeight; }
+          if(d && d.content){
+            full += d.content;
+            /* Markdown re-render, at most once per animation frame. */
+            if(!frame) frame = requestAnimationFrame(paint);
+          }
         }
       }
     }
+    if(frame) cancelAnimationFrame(frame);
     bubble.remove();
     if(full){ history.push({role:'assistant', content:full}); saveHistory(); }
     render();
   }catch(e){
+    if(frame) cancelAnimationFrame(frame);
     bubble.remove();
+    if(full){ history.push({role:'assistant', content:full}); saveHistory(); render(); }
     showError('Could not get a reply — ' + (e && e.message ? e.message : e) +
-      (keyInput.value.trim() ? '' : ' (No API key set — add one above.)'));
+      (keyInput.value.trim() ? '' : ' (No API key set — add one in the sidebar.)'));
   }finally{
-    streaming = false; sendBtn.disabled = false; input.focus();
+    streaming = false; syncComposer(); input.focus();
   }
 }
 input.addEventListener('keydown', (e)=>{ if(e.key === 'Enter' && !e.shiftKey){ e.preventDefault(); send(); } });
 document.getElementById('chatSearch').addEventListener('input', render);
 document.getElementById('systemPrompt').value = localStorage.getItem('gw2a_system_prompt') || '';
 document.getElementById('systemPrompt').addEventListener('change', (e)=>{ setSystemPrompt(e.target.value); render(); });
+document.getElementById('systemPrompt').addEventListener('input', refreshSystemDot);
 document.getElementById('importFile').addEventListener('change', (e)=>{
   if(e.target.files[0]) importChat(e.target.files[0]); e.target.value = ''; });
 document.addEventListener('keydown', (e)=>{
-  if((e.ctrlKey || e.metaKey) && e.key === '/'){ e.preventDefault(); document.getElementById('chatSearch').focus(); }
+  if((e.ctrlKey || e.metaKey) && (e.key === '/' || e.key.toLowerCase() === 'k')){
+    e.preventDefault(); openDrawer(); document.getElementById('chatSearch').focus();
+    document.getElementById('chatSearch').select();
+  }
   else if((e.ctrlKey || e.metaKey) && e.key === 'Enter'){ e.preventDefault(); send(); }
   else if((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'r'){ e.preventDefault(); regenerate(); }
-  else if(e.key === 'Escape'){ document.getElementById('chatSearch').value = ''; render(); }
+  else if(e.key === 'Escape'){
+    closeSystemPanel(); closeUrlPanel(); closeDrawer();
+    const s = document.getElementById('chatSearch');
+    if(s.value){ s.value = ''; render(); }
+  }
 });
-applyTheme(localStorage.getItem('gw2a_theme')
+applyTheme(document.documentElement.getAttribute('data-theme')
+  || localStorage.getItem('gw2a_theme')
   || (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'));
 refreshPresets();
+refreshSystemDot();
 if('serviceWorker' in navigator){ navigator.serviceWorker.register('/sw.js').catch(()=>{}); }
 refreshHint();
-render();
-loadModels();
+allModels = FALLBACK_MODELS.slice();
+document.body.setAttribute('data-mode', 'chat');
+const startHash = String(location.hash || '').replace('#', '').toLowerCase();
+if(startHash === 'image' || startHash === 'video') setMode(startHash, true);
+else { renderModelOptions(); render(); }
+window.addEventListener('hashchange', ()=>{
+  const h = String(location.hash || '').replace('#', '').toLowerCase();
+  if(h === 'image' || h === 'video' || h === 'chat') setMode(h, true);
+});
+autoGrow();
+syncComposer();
+loadModels().then(()=>{ if(!history.length) render(); });
 </script>
 </body>
 </html>

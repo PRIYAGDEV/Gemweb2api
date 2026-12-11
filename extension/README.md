@@ -65,8 +65,17 @@ the popup says so.
 
 ## How it works
 
-- The popup reads the six Gemini session cookies (`SID`, `HSID`,
-  `SSID`, `APISID`, `SAPISID`, `__Secure-1PSID`) via the browser
+- The popup reads the Gemini session cookies your browser actually has
+  via the browser. Only `__Secure-1PSID` and `SAPISID` are required —
+  modern Google sessions (seen live in Brave) often have no
+  `SID`/`HSID`/`APISID` at all. Legacy cookies and the modern stack
+  (`__Secure-1PSIDTS`, `__Secure-1PSIDCC`, `__Secure-1PAPISID`,
+  `__Secure-3PSID`, `__Secure-3PSIDTS`, `__Secure-3PSIDCC`,
+  `__Secure-3PAPISID`, `SIDCC`, `__Host-1PLSID`, `__Host-3PLSID`) are
+  included when present; `NID` and other preference/ad cookies are
+  never read. The admin key and gateway address are checked before
+  cookies, and the server's live signed-in check is the judge. It reads
+  them via the browser
   `cookies` API and POSTs them to your own local server at
   `POST /admin/capture-cookies` with
   `Authorization: Bearer <admin key>` (see `CONTRACT.md`).

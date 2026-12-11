@@ -29,6 +29,8 @@ Optional everywhere: `GEMWEB2API_BASE_URL` (if your port differs),
 | `powershell_models.ps1` | List models. |
 | `powershell_chat.ps1` | One chat request, UTF-8-safe on PowerShell 5.1. |
 | `powershell_streaming.ps1` | Streaming answer, piece by piece, via .NET directly. |
+| `powershell_image_video.ps1` | Nano Banana 3 image or an Omni video job, with plan check and polling. |
+| `media_generation.py` | Same in stdlib Python: `--plan`, images, `--video` jobs, `--auto-fallback`. |
 | `curl.md` | `curl.exe` on Windows without the quoting pain, plus a failure table. |
 | `postman_collection.json` | Import into Postman; set `{{base_url}}`, `{{root_url}}`, `{{api_key}}`, `{{admin_key}}`, `{{model}}`. |
 | `openai-compatible-setup.md` | The exact values for any tool with a custom base URL, and what the gateway does *not* implement. |
