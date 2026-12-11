@@ -1,0 +1,71 @@
+# CI for Gemweb2api -- stdlib only, so there is no pip install step and
+# nothing here touches the network or a real Gemini account. The smoke
+# tests run the server against fakes on localhost with a scratch data
+# dir; the server has no update check, and its account keepalive only
+# ever re-validates configured accounts (CI configures none), so no
+# special "offline" switch is needed.
+#
+# Python versions: the code parses with the 3.8 grammar and claims
+# 3.8+, but 3.8/3.9 are end-of-life and are NOT tested here, so CI
+# does not pretend to vouch for them. Tested: 3.10-3.13 on Windows
+# (the primary platform) and Linux, plus one macOS job because
+# capture_cookies.py has a macOS browser-profile path.
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # UTF-8 everywhere: the tests print em dashes, and a default Windows
+  # console code page would crash on them.
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: utf-8
+  PYTHONDONTWRITEBYTECODE: "1"
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        python: ["3.10", "3.11", "3.12", "3.13"]
+        include:
+          - os: macos-latest
+            python: "3.12"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Show versions
+        run: python --version
+
+      # py_compile every .py, parse every .json, node --check every .js
+      # (node ships on GitHub runners; skipped cleanly if absent).
+      # One stdlib script so Windows/Linux/macOS run identical checks.
+      - name: Static checks
+        run: python tools/ci_checks.py
+
+      - name: Smoke tests (offline, fakes only)
+        run: python test_smoke.py
+
+      # Runs test_tools.py and test_release.py when present, so new
+      # test files are covered without editing this workflow.
+      - name: Tool and release tests (if present)
+        run: python tools/ci_checks.py --optional-tests
