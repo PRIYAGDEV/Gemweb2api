@@ -13573,5 +13573,380 @@ loadModels().then(()=>{ if(!history.length) render(); });
 """
 
 
+
+# ---------------------------------------------------------------------------
+# Spatial 3D glass layer (dashboard / chat / docs)
+#
+# Design system derived 2026-12-11 from the MIT-licensed UI/UX Pro Max
+# skill data (nextlevelbuilder/ui-ux-pro-max-skill), read as text only:
+#   * Product rows: "AI/Chatbot Platform" (AI-Native UI + Glassmorphism),
+#     "Developer Tool / IDE" and "API Developer Portal" (dark, fast,
+#     keyboard-first, copy-paste clarity) -- so depth serves the console,
+#     never the other way round.
+#   * Styles: "Spatial UI (VisionOS)" (frosted panels, depth layers,
+#     dynamic lighting, gaze-hover), "Dimensional Layering" (4-level
+#     elevation, translateZ, spatial hierarchy), "Glassmorphism"
+#     (backdrop blur, translucent face, light-source reflection) and a
+#     restrained slice of "3D & Hyperrealism" / "Tactile Digital"
+#     (multi-layer realistic shadows, physics-ish press). That style row
+#     warns against full hyperrealism on data tables/forms and low-end
+#     devices, so tables, logs and code stay calm and flat-readable.
+#   * "Aurora UI" mesh ambience behind the glass (slow, decorative layer
+#     only), "Modern Dark" ambient blobs + expo-out easing.
+#   * Palette: AI/Chatbot row (#7C3AED violet, #A78BFA, #0891B2 cyan)
+#     reconciled with the existing Gemini blue->violet->teal brand.
+#   * Typography: "Tech Startup" / "Developer Mono" intent (geometric
+#     sans + precise mono) mapped to offline system fonts -- Segoe UI
+#     Variable + Cascadia Code. No webfonts, no CDNs, no GSAP/Three.js:
+#     the skill's motion presets (hover tilt 200-300ms power2.out,
+#     complex 3D tilt with clamped pull, subtle parallax on decorative
+#     layers only) are reimplemented in vanilla CSS/JS below.
+#   * UX rules applied: Excessive Motion (1-2 key motions per view),
+#     Reduced Motion, Hover vs Tap (tilt is decoration, never the only
+#     way to reach an action), Continuous Animation kept near-still,
+#     WCAG AA contrast, visible focus, >=44px touch targets on coarse
+#     pointers, no emoji icons, no layout-shifting press states.
+# One shared block is injected into all three pages so the console,
+# chat and docs are literally the same material.
+# ---------------------------------------------------------------------------
+
+_SPATIAL_3D_CSS = r"""
+/* ===== Spatial 3D glass (UI/UX Pro Max: Spatial UI + Dimensional
+   Layering + Glassmorphism). Light comes from the top-left everywhere,
+   like a real room: bright top edge, shaded bottom edge, contact
+   shadow under every slab, specular glare that follows the cursor. */
+:root{
+  --z1:0 1px 1px rgba(0,0,0,.28),0 4px 10px -4px rgba(0,0,0,.38);
+  --z2:0 1px 1px rgba(0,0,0,.30),0 8px 18px -8px rgba(0,0,0,.48),0 24px 44px -20px rgba(0,0,0,.55);
+  --z3:0 2px 2px rgba(0,0,0,.32),0 14px 28px -10px rgba(0,0,0,.55),0 42px 76px -28px rgba(0,0,0,.68);
+  --z4:0 2px 3px rgba(0,0,0,.36),0 22px 44px -12px rgba(0,0,0,.62),0 70px 130px -36px rgba(0,0,0,.78);
+  --glass-edge:inset 0 1px 0 rgba(255,255,255,.22),inset 1px 0 0 rgba(255,255,255,.07),
+    inset -1px 0 0 rgba(255,255,255,.03),inset 0 -1px 0 rgba(0,0,0,.42),
+    inset 0 14px 22px -18px rgba(255,255,255,.20),inset 0 -22px 30px -24px rgba(0,0,0,.55);
+  --glass-face:linear-gradient(150deg,rgba(255,255,255,.105) 0%,rgba(255,255,255,.045) 34%,
+    rgba(255,255,255,.012) 58%,rgba(124,58,237,.045) 82%,rgba(8,145,178,.05) 100%);
+  --glass-base:rgba(17,22,36,.66);
+  --glass-line:rgba(255,255,255,.14);
+  --sheen:rgba(255,255,255,.20); --glare-core:rgba(255,255,255,.30);
+  --glare-halo:rgba(167,139,250,.16); --well:rgba(3,5,11,.55);
+  --well-edge:inset 0 2px 5px rgba(0,0,0,.55),inset 0 -1px 0 rgba(255,255,255,.09),inset 1px 0 3px rgba(0,0,0,.30);
+  --expo:cubic-bezier(.16,1,.3,1); --spring:cubic-bezier(.34,1.35,.5,1);
+  --par-x:0px; --par-y:0px;
+}
+[data-theme="light"]{
+  --z1:0 1px 1px rgba(30,41,82,.10),0 4px 10px -4px rgba(30,41,82,.14);
+  --z2:0 1px 1px rgba(30,41,82,.10),0 8px 18px -8px rgba(30,41,82,.18),0 24px 44px -20px rgba(30,41,82,.22);
+  --z3:0 2px 2px rgba(30,41,82,.11),0 14px 28px -10px rgba(30,41,82,.20),0 42px 76px -28px rgba(30,41,82,.28);
+  --z4:0 2px 3px rgba(30,41,82,.12),0 22px 44px -12px rgba(30,41,82,.24),0 70px 130px -36px rgba(30,41,82,.34);
+  --glass-edge:inset 0 1px 0 rgba(255,255,255,.95),inset 1px 0 0 rgba(255,255,255,.65),
+    inset -1px 0 0 rgba(30,41,82,.05),inset 0 -1px 0 rgba(30,41,82,.14),
+    inset 0 14px 22px -18px rgba(255,255,255,.9),inset 0 -22px 30px -24px rgba(30,41,82,.16);
+  --glass-face:linear-gradient(150deg,rgba(255,255,255,.92) 0%,rgba(255,255,255,.68) 38%,
+    rgba(238,242,255,.58) 68%,rgba(224,231,255,.62) 100%);
+  --glass-base:rgba(255,255,255,.55); --glass-line:rgba(30,41,82,.13);
+  --sheen:rgba(255,255,255,.75); --glare-core:rgba(255,255,255,.85);
+  --glare-halo:rgba(124,58,237,.10); --well:rgba(226,232,246,.75);
+  --well-edge:inset 0 2px 5px rgba(30,41,82,.16),inset 0 -1px 0 rgba(255,255,255,.95),inset 1px 0 3px rgba(30,41,82,.08);
+}
+/* Ambient room: aurora orbs with real falloff + a floor glow, so the
+   backdrop blur has something physical to blur. Decorative layer only
+   (skill parallax rule); drifts a few px opposite the cursor. */
+body::after{content:"";position:fixed;inset:-70px;z-index:0;pointer-events:none;
+  background:
+    radial-gradient(340px 340px at 16% 12%,rgba(79,140,255,.30),rgba(79,140,255,.10) 46%,transparent 72%),
+    radial-gradient(400px 400px at 86% 6%,rgba(124,58,237,.30),rgba(155,114,242,.11) 48%,transparent 74%),
+    radial-gradient(360px 300px at 72% 92%,rgba(8,145,178,.24),rgba(45,212,191,.08) 50%,transparent 74%),
+    radial-gradient(240px 200px at 34% 86%,rgba(167,139,250,.16),transparent 72%),
+    radial-gradient(120% 46% at 50% 118%,rgba(91,108,255,.13),transparent 70%);
+  transform:translate3d(var(--par-x),var(--par-y),0) scale(1.03);
+  transition:transform .9s var(--expo)}
+[data-theme="light"] body::after{opacity:.62}
+/* The glass slab itself: translucent face, thickness edges, layered
+   contact/ambient/key shadows. Blur stays modest (14px) and only on
+   real panels -- Windows laptops, not showroom hardware. */
+.card,details.fold,.stat,.quick-card,.account,.model,.skill,.tile,.hero,
+.login-card,.suggestion,.job-card,#composer,.modal,.toast,#toast{
+  background-image:var(--glass-face);background-color:var(--glass-base);
+  border:1px solid var(--glass-line);
+  box-shadow:var(--z2),var(--glass-edge);
+  backdrop-filter:blur(14px) saturate(150%);-webkit-backdrop-filter:blur(14px) saturate(150%)}
+.hero,.login-card,.modal{box-shadow:var(--z4),var(--glass-edge);border-radius:22px}
+#composer{box-shadow:var(--z3),var(--glass-edge)}
+.card.pad0,.code-block,.codeblock,pre.log{box-shadow:var(--z2),inset 0 1px 0 rgba(255,255,255,.10),inset 0 -1px 0 rgba(0,0,0,.4)}
+/* Data stays readable: tables/logs/code get elevation, never tilt. */
+.sidebar,#sidebar{
+  background-image:linear-gradient(168deg,rgba(255,255,255,.075),rgba(255,255,255,.015) 42%,rgba(124,58,237,.05));
+  box-shadow:18px 0 44px -24px rgba(0,0,0,.62),inset -1px 0 0 rgba(255,255,255,.10),inset 0 1px 0 rgba(255,255,255,.14);
+  backdrop-filter:blur(20px) saturate(160%);-webkit-backdrop-filter:blur(20px) saturate(160%)}
+.topbar,#topbar{
+  background-image:linear-gradient(180deg,rgba(255,255,255,.07),rgba(255,255,255,.01));
+  box-shadow:0 14px 34px -22px rgba(0,0,0,.65),inset 0 1px 0 rgba(255,255,255,.13),inset 0 -1px 0 rgba(0,0,0,.28);
+  backdrop-filter:blur(18px) saturate(155%);-webkit-backdrop-filter:blur(18px) saturate(155%)}
+/* Cursor-tracked tilt targets. Perspective lives in the JS transform
+   so grids never need a shared 3D context (no clipping surprises). */
+.gw-tilt{position:relative;transform-style:preserve-3d;
+  transition:transform .55s var(--spring),box-shadow .35s var(--expo)}
+.gw-tilt.gw-live{transition:transform .12s ease-out,box-shadow .25s var(--expo);will-change:transform;
+  box-shadow:var(--z3),var(--glass-edge)}
+.gw-glare{position:absolute;inset:0;border-radius:inherit;pointer-events:none;z-index:4;opacity:0;
+  background:
+    radial-gradient(300px 300px at var(--gx,50%) var(--gy,0%),var(--glare-core),var(--glare-halo) 42%,transparent 72%),
+    linear-gradient(115deg,transparent 34%,var(--sheen) 49%,transparent 63%);
+  background-size:auto,260% 260%;background-position:0 0,var(--gx,50%) var(--gy,50%);
+  mix-blend-mode:screen;transition:opacity .3s var(--expo)}
+[data-theme="light"] .gw-glare{mix-blend-mode:soft-light}
+.gw-tilt.gw-live .gw-glare{opacity:1}
+/* Inner depth: icons and headline numbers sit proud of the glass. */
+.gw-tilt .tile-ic,.gw-tilt .sug-ic,.gw-tilt .empty-ic{transform:translateZ(22px)}
+.gw-tilt .value,.gw-tilt .model-name,.gw-tilt .account-name,.gw-tilt .q-title{transform:translateZ(14px)}
+.tile-ic,.sug-ic,.empty-ic,.check-ic{
+  background-image:linear-gradient(150deg,rgba(255,255,255,.26),rgba(255,255,255,.05) 46%,rgba(0,0,0,.14));
+  box-shadow:var(--z1),inset 0 1px 0 rgba(255,255,255,.38),inset 0 -2px 4px rgba(0,0,0,.22)}
+/* The spark, as a cut-glass object: faceted tile, specular streak,
+   soft cast shadow, gentle float (stilled by reduced motion). */
+.logo-tile{position:relative;overflow:hidden;border-radius:14px;
+  background:linear-gradient(150deg,rgba(147,183,255,.42) 0%,rgba(79,140,255,.24) 30%,
+    rgba(124,58,237,.30) 58%,rgba(8,145,178,.34) 100%);
+  border:1px solid rgba(255,255,255,.34);
+  box-shadow:0 3px 5px rgba(0,0,0,.34),0 12px 24px -8px rgba(79,90,255,.55),
+    inset 0 1px 0 rgba(255,255,255,.65),inset 1px 0 0 rgba(255,255,255,.22),
+    inset 0 -3px 6px rgba(10,8,40,.42),inset -2px 0 5px rgba(10,8,40,.18);
+  animation:gw-float 6s ease-in-out infinite}
+.logo-tile::after{content:"";position:absolute;inset:0;pointer-events:none;
+  background:linear-gradient(122deg,rgba(255,255,255,.55) 0%,rgba(255,255,255,.14) 30%,transparent 52%),
+    linear-gradient(0deg,transparent 62%,rgba(255,255,255,.10))}
+.logo-tile svg{position:relative;z-index:1;
+  filter:drop-shadow(0 1px 1px rgba(255,255,255,.45)) drop-shadow(0 3px 4px rgba(12,8,50,.55))}
+@keyframes gw-float{0%,100%{transform:translateY(0) rotate(-1deg)}50%{transform:translateY(-2.5px) rotate(1.2deg)}}
+.hero-spark,.welcome-spark,.model-spark{
+  filter:drop-shadow(0 2px 2px rgba(255,255,255,.25)) drop-shadow(0 14px 22px rgba(99,80,255,.5));
+  animation:gw-float 7s ease-in-out infinite}
+/* Physical buttons: raised cap, lit top, shaded underside, coloured
+   cast shadow; press collapses the shadow like a real key. No layout
+   bounds ever change (skill: stable interaction states). */
+.btn,.btn-primary{
+  background-image:linear-gradient(180deg,rgba(255,255,255,.34),rgba(255,255,255,.06) 46%,rgba(0,0,0,.16)),
+    linear-gradient(135deg,#4f8cff,#7c3aed 55%,#0d9488);
+  border:1px solid rgba(255,255,255,.30);text-shadow:0 1px 2px rgba(10,8,50,.35);
+  box-shadow:0 2px 3px rgba(0,0,0,.32),0 12px 24px -8px rgba(99,80,255,.62),
+    inset 0 1px 0 rgba(255,255,255,.55),inset 0 -2px 4px rgba(10,8,50,.34);
+  transition:filter .18s var(--expo),transform .16s var(--expo),box-shadow .18s var(--expo),background .18s,border-color .18s,color .18s}
+.btn:hover,.btn-primary:hover{transform:translateY(-1.5px);
+  box-shadow:0 3px 4px rgba(0,0,0,.30),0 18px 34px -10px rgba(99,80,255,.72),
+    inset 0 1px 0 rgba(255,255,255,.62),inset 0 -2px 4px rgba(10,8,50,.30)}
+.btn:active,.btn-primary:active{transform:translateY(1px) scale(.985);
+  box-shadow:0 1px 2px rgba(0,0,0,.36),0 5px 12px -6px rgba(99,80,255,.55),
+    inset 0 2px 6px rgba(10,8,50,.38),inset 0 -1px 0 rgba(255,255,255,.22)}
+.btn.ghost,.btn.danger,.icon-btn,.theme-btn{
+  background-image:linear-gradient(180deg,rgba(255,255,255,.13),rgba(255,255,255,.03) 48%,rgba(0,0,0,.10));
+  box-shadow:var(--z1),inset 0 1px 0 rgba(255,255,255,.22),inset 0 -1px 0 rgba(0,0,0,.28);text-shadow:none}
+.btn.ghost:active,.icon-btn:active{transform:translateY(1px) scale(.97);
+  box-shadow:inset 0 2px 6px rgba(0,0,0,.34),inset 0 -1px 0 rgba(255,255,255,.12)}
+#sendBtn{box-shadow:0 2px 3px rgba(0,0,0,.34),0 12px 26px -8px rgba(99,80,255,.75),
+  inset 0 1px 0 rgba(255,255,255,.6),inset 0 -3px 6px rgba(10,8,50,.38)}
+/* Wells, not boxes: inputs are carved in; focus lights the rim. */
+input,select,textarea{background-color:var(--well);box-shadow:var(--well-edge)}
+input:focus,select:focus,textarea:focus{
+  box-shadow:var(--well-edge),0 0 0 3px rgba(91,140,255,.30),0 0 22px -6px rgba(124,58,237,.55)}
+.badge,.pill,.pill-chip,.base-chip,.status-pill,.token-pill,.aspect-chip,.url-chip,.req-tag,.attach-tag{
+  background-image:linear-gradient(180deg,rgba(255,255,255,.16),rgba(255,255,255,.02) 52%,rgba(0,0,0,.10));
+  box-shadow:0 2px 5px -2px rgba(0,0,0,.4),inset 0 1px 0 rgba(255,255,255,.26),inset 0 -1px 0 rgba(0,0,0,.22)}
+.switch{box-shadow:inset 0 2px 5px rgba(0,0,0,.48),inset 0 -1px 0 rgba(255,255,255,.14),0 1px 0 rgba(255,255,255,.08)}
+.switch::after{background:linear-gradient(160deg,#ffffff,#c3cbe0 58%,#8d99b5);
+  box-shadow:0 2px 5px rgba(0,0,0,.5),inset 0 1px 0 #fff,inset 0 -2px 3px rgba(30,41,82,.35)}
+.nav-item,.conv{transition:background .18s,color .18s,transform .2s var(--expo),box-shadow .2s var(--expo)}
+.nav-item:hover,.conv:hover{transform:translateX(2px)}
+.nav-item.active,.conv.active{
+  box-shadow:var(--z1),inset 0 1px 0 rgba(255,255,255,.24),inset 0 -1px 0 rgba(0,0,0,.26)}
+.tabs,.segmented{box-shadow:var(--well-edge)}
+.tabs button.active,.tabs .tab.active,.segmented button.on,.segmented .on{
+  box-shadow:0 3px 8px -2px rgba(0,0,0,.5),inset 0 1px 0 rgba(255,255,255,.34),inset 0 -2px 4px rgba(0,0,0,.20)}
+.bar-track,.token-track,.job-track,.track{box-shadow:inset 0 2px 5px rgba(0,0,0,.5),inset 0 -1px 0 rgba(255,255,255,.10)}
+.bar-fill{box-shadow:inset 0 1px 0 rgba(255,255,255,.55),0 0 14px -2px rgba(124,58,237,.75)}
+/* Chat: bubbles float, generated media sits in a device-like frame. */
+.user-bubble{
+  background-image:linear-gradient(150deg,rgba(255,255,255,.20),rgba(255,255,255,.03) 44%,rgba(0,0,0,.10)),
+    linear-gradient(135deg,rgba(79,140,255,.34),rgba(124,58,237,.30));
+  box-shadow:var(--z2),inset 0 1px 0 rgba(255,255,255,.38),inset 0 -2px 5px rgba(10,8,50,.28)}
+.media-card{position:relative;border-radius:20px;padding:6px;
+  background:linear-gradient(160deg,rgba(255,255,255,.22),rgba(255,255,255,.05) 40%,rgba(0,0,0,.22)),var(--glass-base);
+  border:1px solid var(--glass-line);box-shadow:var(--z3),var(--glass-edge)}
+.media-card img,.media-card video{border-radius:15px;
+  box-shadow:inset 0 0 0 1px rgba(255,255,255,.16),0 1px 0 rgba(255,255,255,.18)}
+.avatar{box-shadow:var(--z1),inset 0 1px 0 rgba(255,255,255,.45),inset 0 -2px 4px rgba(10,8,50,.30)}
+/* Entrances with depth, toasts that arrive in the room. */
+@keyframes gw-rise{from{opacity:0;transform:perspective(1100px) translateY(14px) rotateX(4deg)}
+  to{opacity:1;transform:perspective(1100px) translateY(0) rotateX(0)}}
+.page,.welcome,.login-card{animation:gw-rise .5s var(--expo)}
+@keyframes gw-toast{from{opacity:0;transform:perspective(800px) translateY(16px) rotateX(-9deg) scale(.97)}
+  to{opacity:1;transform:perspective(800px) translateY(0) rotateX(0) scale(1)}}
+.toast{animation:gw-toast .42s var(--spring)}
+.skel,.skeleton,.shimmer{position:relative;overflow:hidden}
+.gw-fx-btn{display:inline-flex;align-items:center;gap:7px;margin-top:10px;padding:7px 12px;
+  border-radius:999px;border:1px solid var(--glass-line);color:var(--muted);cursor:pointer;
+  font:inherit;font-size:12px;font-weight:620;
+  background-image:linear-gradient(180deg,rgba(255,255,255,.14),rgba(255,255,255,.02) 52%,rgba(0,0,0,.10));
+  background-color:var(--panel2);
+  box-shadow:var(--z1),inset 0 1px 0 rgba(255,255,255,.24),inset 0 -1px 0 rgba(0,0,0,.24)}
+.gw-fx-btn:hover{color:var(--text)}
+.gw-fx-btn .gw-fx-dot{width:7px;height:7px;border-radius:99px;background:var(--teal);
+  box-shadow:0 0 8px rgba(45,212,191,.9),inset 0 1px 0 rgba(255,255,255,.8)}
+.gw-fx-btn[aria-pressed="false"] .gw-fx-dot{background:var(--faint);box-shadow:none}
+/* Reduced effects (toggle or OS): same materials, no motion, cheaper
+   blur. Functionality is identical either way. */
+html[data-effects="reduced"] body::after{transition:none;transform:none}
+html[data-effects="reduced"] .logo-tile,html[data-effects="reduced"] .hero-spark,
+html[data-effects="reduced"] .welcome-spark,html[data-effects="reduced"] .model-spark,
+html[data-effects="reduced"] .page,html[data-effects="reduced"] .welcome,
+html[data-effects="reduced"] .login-card,html[data-effects="reduced"] .toast{animation:none}
+html[data-effects="reduced"] .card,html[data-effects="reduced"] .stat,
+html[data-effects="reduced"] .model,html[data-effects="reduced"] .account,
+html[data-effects="reduced"] .skill,html[data-effects="reduced"] .tile{
+  backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)}
+@media (pointer:coarse){
+  .btn,.icon-btn,.nav-item,.gw-fx-btn{min-height:44px}
+  .icon-btn{min-width:44px}
+  .btn.small{min-height:40px}
+}
+@media (max-width:820px){
+  body::after{inset:-30px}
+  .card,.stat,.model,.account,.skill,.tile,.suggestion{
+    backdrop-filter:blur(8px) saturate(140%);-webkit-backdrop-filter:blur(8px) saturate(140%)}
+}
+@media (prefers-reduced-motion:reduce){
+  body::after{transition:none;transform:none}
+  .logo-tile,.hero-spark,.welcome-spark,.model-spark,.page,.welcome,.login-card,.toast{animation:none}
+  .gw-tilt,.btn,.btn-primary,.nav-item,.conv{transition:none}
+}
+"""
+
+_SPATIAL_3D_JS = r"""
+<script>
+/* Spatial 3D glass behaviour -- vanilla reimplementation of the
+   UI/UX Pro Max motion presets (hover card tilt 200-300ms power2.out;
+   complex 3D tilt with clamped pull + cleanup; subtle parallax on the
+   decorative layer only). No GSAP, no network, transform/opacity only.
+   Tilt is pure decoration: touch, small screens, reduced motion and
+   the user's own Effects toggle all switch it off, and every control
+   stays exactly where the layout put it. */
+(function(){
+  "use strict";
+  var root=document.documentElement;
+  var mq=function(q){return window.matchMedia&&window.matchMedia(q).matches;};
+  var stored=null; try{stored=localStorage.getItem("gw2a_effects");}catch(e){}
+  var reduced = stored==="reduced" || (stored!=="full" && mq("(prefers-reduced-motion: reduce)"));
+  root.setAttribute("data-effects", reduced?"reduced":"full");
+
+  /* Effects toggle in the sidebar foot (all three pages have one). */
+  function addToggle(){
+    var host=document.querySelector(".side-foot");
+    if(!host||document.getElementById("gwFxBtn"))return;
+    var b=document.createElement("button");
+    b.type="button"; b.id="gwFxBtn"; b.className="gw-fx-btn";
+    b.setAttribute("aria-label","Toggle 3D glass effects");
+    function paint(){
+      b.setAttribute("aria-pressed", reduced?"false":"true");
+      b.innerHTML='<span class="gw-fx-dot" aria-hidden="true"></span>'+(reduced?"3D effects off":"3D effects on");
+    }
+    b.addEventListener("click",function(){
+      reduced=!reduced;
+      root.setAttribute("data-effects", reduced?"reduced":"full");
+      try{localStorage.setItem("gw2a_effects", reduced?"reduced":"full");}catch(e){}
+      if(reduced) resetAll();
+      paint();
+    });
+    paint(); host.appendChild(b);
+  }
+
+  var fine = mq("(pointer: fine)") && mq("(hover: hover)");
+  var SELECTOR=".stat,.quick-card,.account,.model,.skill,.tile,.suggestion,"
+    +".media-card,.job-card,.hero,.login-card";
+  var live=null, frame=0, pending=null;
+
+  function eligible(el){
+    if(reduced||!fine||window.innerWidth<860) return false;
+    if(el.closest("table")||el.querySelector("table")) return false; /* data stays still */
+    return true;
+  }
+  function glare(el){
+    var g=el.querySelector(":scope > .gw-glare");
+    if(!g){g=document.createElement("span");g.className="gw-glare";
+      g.setAttribute("aria-hidden","true");el.appendChild(g);}
+    return g;
+  }
+  function reset(el){
+    if(!el) return;
+    el.classList.remove("gw-live"); el.style.transform="";
+    if(live===el) live=null;
+  }
+  function resetAll(){
+    var all=document.querySelectorAll(".gw-tilt.gw-live");
+    for(var i=0;i<all.length;i++) reset(all[i]);
+    root.style.setProperty("--par-x","0px"); root.style.setProperty("--par-y","0px");
+  }
+  function apply(){
+    frame=0;
+    if(!pending) return;
+    var p=pending; pending=null;
+    var el=p.el, r=el.getBoundingClientRect();
+    if(!r.width||!r.height) return;
+    var x=(p.cx-r.left)/r.width, y=(p.cy-r.top)/r.height;
+    x=Math.max(0,Math.min(1,x)); y=Math.max(0,Math.min(1,y));
+    /* Clamped pull (skill rule): big slabs tilt less than small cards,
+       and nothing ever leaves its own hit box. */
+    var size=Math.max(r.width,r.height);
+    var max=size>620?2.4:size>380?4.2:6.5;
+    var rx=((0.5-y)*2*max).toFixed(2), ry=((x-0.5)*2*max).toFixed(2);
+    el.style.transform="perspective(1050px) rotateX("+rx+"deg) rotateY("+ry
+      +"deg) translateY(-4px) translateZ(6px) scale(1.012)";
+    el.style.setProperty("--gx",(x*100).toFixed(1)+"%");
+    el.style.setProperty("--gy",(y*100).toFixed(1)+"%");
+  }
+  /* One delegated listener set for the whole page, so cards rendered
+     later (accounts, models, gallery) just work -- and there is
+     exactly one cleanup path. */
+  document.addEventListener("pointermove",function(e){
+    if(e.pointerType&&e.pointerType!=="mouse") return;
+    if(!reduced&&fine&&window.innerWidth>=860){
+      var px=((e.clientX/window.innerWidth)-0.5)*-16;
+      var py=((e.clientY/window.innerHeight)-0.5)*-12;
+      root.style.setProperty("--par-x",px.toFixed(1)+"px");
+      root.style.setProperty("--par-y",py.toFixed(1)+"px");
+    }
+    var el=e.target&&e.target.closest?e.target.closest(SELECTOR):null;
+    /* closest() already gives the innermost card */
+    if(live&&live!==el) reset(live);
+    if(!el||!eligible(el)) return;
+    /* Never tilt while the user is typing, selecting or dragging a
+       control inside the card. */
+    if(e.buttons) return;
+    var a=document.activeElement;
+    if(a&&el.contains(a)&&/INPUT|SELECT|TEXTAREA/.test(a.tagName)) {reset(el);return;}
+    if(!el.classList.contains("gw-tilt")) el.classList.add("gw-tilt");
+    glare(el); el.classList.add("gw-live"); live=el;
+    pending={el:el,cx:e.clientX,cy:e.clientY};
+    if(!frame) frame=requestAnimationFrame(apply);
+  },{passive:true});
+  root.addEventListener("pointerleave",function(){reset(live);});
+  window.addEventListener("blur",resetAll);
+  window.addEventListener("resize",resetAll,{passive:true});
+  if(document.readyState==="loading") document.addEventListener("DOMContentLoaded",addToggle);
+  else addToggle();
+})();
+</script>
+"""
+
+
+def _with_spatial_3d(page):
+    """Inject the shared spatial-glass CSS/JS into one embedded page."""
+    page = page.replace("</style>", _SPATIAL_3D_CSS + "</style>", 1)
+    return page.replace("</body>", _SPATIAL_3D_JS + "</body>", 1)
+
+
+DASHBOARD_HTML = _with_spatial_3d(DASHBOARD_HTML)
+DOCS_HTML = _with_spatial_3d(DOCS_HTML)
+CHAT_HTML = _with_spatial_3d(CHAT_HTML)
+
+
 if __name__ == "__main__":
     main()

@@ -139,6 +139,21 @@ credentials.
 
 ## Web chat, dashboard, playground
 
+All three pages (and the extension popup) share one **spatial 3D glass**
+material: frosted slabs with real thickness (lit top edge, shaded underside,
+layered contact/ambient shadows), aurora ambience behind the blur, cards
+that tilt in perspective with a specular glare following your cursor,
+physical buttons that press like keys, carved-in inputs and a cut-glass
+spark logo — in a dark room or soft daylight. The design system was derived
+from the MIT-licensed
+[UI/UX Pro Max skill](https://github.com/nextlevelbuilder/ui-ux-pro-max-skill)
+(Spatial UI + Dimensional Layering + Glassmorphism over an AI-Native base),
+reimplemented in pure CSS/vanilla JS: still **zero CDNs, webfonts or
+libraries**, so it works fully offline. Depth is decoration only — tables,
+logs and code stay still, tilt switches itself off on touch/small screens
+and for `prefers-reduced-motion`, and the **3D effects** toggle in the
+sidebar turns it down any time on a slower laptop.
+
 **`/chat`** — streaming replies, model picker (Gemini 4 first, each model's
 base URL shown), system prompt, presets, conversation search, edit-last /
 regenerate, export/import conversation JSON, rough token estimate,

@@ -1780,6 +1780,36 @@ def main():
                   "/v1/videos/generations", "Nano Banana", "/v1/plan",
                   "auto_fallback")), status)
 
+        # Spatial 3D glass (UI/UX Pro Max): same material on all three
+        # pages, cursor tilt + glare, effects toggle, reduced motion,
+        # and still fully offline (no CDN script/style/font anywhere).
+        for _path in ("/dashboard", "/chat", "/docs"):
+            status, body = http(port, "GET", _path)
+            check("spatial 3D glass on %s" % _path,
+                  status == 200 and all(x in body for x in (
+                      "Spatial 3D glass", "--glass-edge", "--z4:",
+                      "gw-tilt", "gw-glare", "perspective(1050px)",
+                      "requestAnimationFrame", "gw2a_effects",
+                      'data-effects', "prefers-reduced-motion",
+                      "pointer:coarse", "backdrop-filter:blur(14px)",
+                      "gw-float"))
+                  and 'src="http' not in body and "cdn" not in body.lower()
+                  and "fonts.googleapis" not in body
+                  and "gsap" not in body.lower().replace(
+                      "no gsap", "").replace("gsap, no network", ""),
+                  (status, _path))
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "extension", "popup.html"),
+                  encoding="utf-8") as _f:
+            _popup = _f.read()
+        check("extension popup: spatial glass, contract intact",
+              all(x in _popup for x in (
+                  "Spatial 3D glass, popup edition", "gw-float",
+                  'id="connectBtn"', 'id="openDashBtn"', 'id="status"',
+                  'id="serverUrl"', 'id="adminKey"', 'id="labelInput"',
+                  'src="popup.js"', "prefers-reduced-motion"))
+              and "<script>" not in _popup, len(_popup))
+
         # 20. Image / video generation, Google AI plans, modern cookies.
         # Fresh data dir so account plans are exactly what this section
         # sets up; upstream is mocked at gw._media_upstream (the single
