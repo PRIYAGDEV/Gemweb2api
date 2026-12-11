@@ -1021,6 +1021,134 @@ class TestExtensionPopup(unittest.TestCase):
         self.assertIn("https://gemini.google.com/", text)
 
 
+class TestCaptureProtocol(unittest.TestCase):
+    """tools/capture_protocol.py: slot facts out, secrets never."""
+
+    SECRETS = ("my private prompt about the blue door",
+               "FAKEATTOKEN1234567890", "fake-cookie-value-xyz",
+               "someone@example.com", "c_0123456789abcdef",
+               "123e4567-e89b-12d3-a456-426614174000",
+               "/uploads/private-file-ref-9",
+               "https://gemini.google.com/app/0123456789abcdef",
+               "SNlM0e-FAKE-TOKEN-987654321")
+
+    def _inner(self):
+        inner = [None] * 102
+        message = [self.SECRETS[0], 0, None,
+                   [[None, None, self.SECRETS[6]]], None, None, 0,
+                   None, None, [None] * 7]
+        message[9][6] = [None, [None, "16:9", 2, 1]]
+        inner[0] = message
+        inner[1] = ["en"]
+        inner[2] = [self.SECRETS[4], "r_0123456789abcdef", self.SECRETS[3]]
+        inner[17] = [[0]]
+        inner[41] = [2]
+        inner[49] = 14
+        inner[55] = [[63, 65]]
+        inner[59] = self.SECRETS[5]
+        inner[61] = [self.SECRETS[7], self.SECRETS[8]]
+        inner[79] = 1
+        return inner
+
+    def _module(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "capture_protocol",
+            os.path.join(HERE, "tools", "capture_protocol.py"))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_form_body_redacts_everything_but_slots(self):
+        import urllib.parse
+        cp = self._module()
+        body = urllib.parse.urlencode({
+            "f.req": json.dumps([None, json.dumps(self._inner())]),
+            "at": self.SECRETS[1]})
+        reports = cp.captures_from_text(body)
+        self.assertEqual(len(reports), 1)
+        out = json.dumps(reports)
+        for secret in self.SECRETS:
+            self.assertNotIn(secret, out)
+        summary = reports[0]["summary"]
+        self.assertEqual(summary["inner_49_feature_mode"], 14)
+        self.assertEqual(summary["inner_55_composer_options"], [[63, 65]])
+        self.assertEqual(summary["message_9_6_media"],
+                         [None, [None, "16:9", 2, 1]])
+        self.assertEqual(summary["inner_17_turn"], [[0]])
+        self.assertTrue(summary["has_file_refs"])
+        self.assertEqual(reports[0]["form_fields"], ["at", "f.req"])
+        prompt = reports[0]["slots"]["0"][0]
+        self.assertEqual(prompt["redacted"], "prompt")
+        self.assertEqual(prompt["length"], len(self.SECRETS[0]))
+
+    def test_har_headers_cookies_and_query_never_read(self):
+        import urllib.parse
+        cp = self._module()
+        body = urllib.parse.urlencode({
+            "f.req": json.dumps([None, json.dumps(self._inner())]),
+            "at": self.SECRETS[1]})
+        har = {"log": {"entries": [
+            {"request": {
+                "url": "https://gemini.google.com/u/5/_/BardChatUi/data/"
+                       "assistant.lamda.BardFrontendService/StreamGenerate"
+                       "?bl=boq_gemini-web-uiserver_20261208.07_p0"
+                       "&f.sid=FAKEATTOKEN1234567890",
+                "headers": [{"name": "Cookie",
+                             "value": "SAPISID=" + self.SECRETS[2]}],
+                "cookies": [{"name": "SAPISID", "value": self.SECRETS[2]}],
+                "postData": {"text": body}}},
+            {"request": {"url": "https://example.com/other",
+                         "postData": {"text": body}}},
+        ]}}
+        reports = cp.captures_from_text(json.dumps(har))
+        self.assertEqual(len(reports), 1)
+        out = json.dumps(reports)
+        for secret in self.SECRETS:
+            self.assertNotIn(secret, out)
+        self.assertEqual(reports[0]["build_bl"],
+                         "boq_gemini-web-uiserver_20261208.07_p0")
+        self.assertNotIn("?", reports[0]["path"])
+
+    def test_bare_freq_inner_and_cli(self):
+        cp = self._module()
+        freq = json.dumps([None, json.dumps(self._inner())])
+        self.assertEqual(
+            cp.captures_from_text(freq)[0]["summary"]
+            ["inner_49_feature_mode"], 14)
+        self.assertEqual(
+            cp.captures_from_text(json.dumps(self._inner()))[0]
+            ["summary"]["inner_55_composer_options"], [[63, 65]])
+        self.assertEqual(cp.captures_from_text("hello world"), [])
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "payload.txt")
+            out = os.path.join(tmp, "redacted.json")
+            with open(src, "w", encoding="utf-8") as f:
+                f.write(freq)
+            self.assertEqual(cp.main([src, "--out", out]), 0)
+            with open(out, encoding="utf-8") as f:
+                text = f.read()
+            for secret in self.SECRETS:
+                self.assertNotIn(secret, text)
+        bat = read("capture-protocol.bat")
+        self.assertIn("capture_protocol.py", bat)
+
+    def test_popup_shows_account_index_and_switch_flow(self):
+        js = read("extension", "popup.js")
+        html = read("extension", "popup.html")
+        self.assertIn("currentTabAccount", js)
+        self.assertIn("Default account (auth user 0)", js)
+        self.assertIn("shared_accounts_refreshed", js)
+        self.assertNotIn("separate browser profile for this one", js)
+        self.assertIn('id="accountIndex"', html)
+        self.assertIn('id="openGeminiBtn"', html)
+        self.assertIn("no new browser profile needed", html)
+        # Contract intact: no new permissions for names/emails.
+        manifest = json.loads(read("extension", "manifest.json"))
+        self.assertEqual(sorted(manifest["permissions"]),
+                         ["activeTab", "cookies", "storage"])
+
+
 class TestNoSecrets(unittest.TestCase):
     PRODUCT_FILES = (
         BATCH_FILES + ["gemweb2api_cli.py", "mcp_server.py"]

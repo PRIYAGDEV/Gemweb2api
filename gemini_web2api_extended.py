@@ -426,6 +426,40 @@ ALIASES.update({
     "imagen": "imagen-4",
 })
 
+# The web Images/Videos tools do not offer a direct sub-model switch:
+# /image shows a chat-model picker (Auto/Hydrogen/Neon) and Google
+# picks the generation model behind it. Say so on every media model
+# instead of implying nano-banana-pro / veo-* is selectable upstream.
+# Backends: "gemini" (Gemini Web tool mode, working path) and "flow"
+# (Google Flow, DESIGNED, not connected -- see _resolve_backend and
+# README "Google Flow"). Flow is where Veo 3.1 tiers, Omni, Nano
+# Banana 3/Pro and Imagen 4 live with real model pickers, ingredients,
+# extend and upscale, but Flow generation is protected by reCAPTCHA
+# Enterprise and refuses non-UI requests, so the only honest backend
+# is the user's own logged-in browser driving the real UI. Nothing
+# here bypasses that check or fakes Flow API calls with cookies.
+_FLOW_MODELS = {
+    "nano-banana-3": "Nano Banana 3", "nano-banana-pro": "Nano Banana Pro",
+    "nano-banana-2.1": "Nano Banana 2.1",
+    "nano-banana-2-lite": "Nano Banana 2 Lite", "imagen-4": "Imagen 4",
+    "gemini-omni-1.2-flash": "Omni 1.2 Flash",
+    "veo-3.1": "Veo 3.1 Quality", "veo-3.1-fast": "Veo 3.1 Fast",
+    "veo-3.1-lite": "Veo 3.1 Lite",
+}
+for _media_name, _media_cfg in MODELS.items():
+    _media_cfg["backend"] = "gemini"
+    _media_cfg["backends"] = ["gemini"] + (
+        ["flow"] if _media_name in _FLOW_MODELS else [])
+    _media_cfg["flow_model"] = _FLOW_MODELS.get(_media_name)
+    if _media_cfg.get("kind") in ("image", "video"):
+        _tool = "Images" if _media_cfg["kind"] == "image" else "Videos"
+        _media_cfg["capabilities"]["notes"] += (
+            " Sent through Gemini Web's native %s tool; Google picks "
+            "the exact sub-model behind it, so this id selects the "
+            "gateway's options, limits and routing, not a guaranteed "
+            "upstream sub-model." % _tool)
+del _media_name, _media_cfg
+
 MEDIA_ENDPOINTS = {
     "image": "POST /v1/images/generations (or /v1/images/edits)",
     "video": "POST /v1/videos/generations",
@@ -512,6 +546,28 @@ def _plan_source(account):
     return "unknown"
 
 
+# Gemini's "punt" upsell: when a plain CHAT request asks for a video
+# (or image) the model cannot invoke the generation tool and answers
+# with marketing copy linking one.google.com/ai?...gemini_upsell_*_punt
+# ("To create videos, upgrade to a Google AI plan") -- seen live
+# 2026-12-11 on a confirmed Google AI Pro account, because the old
+# gateway sent generation as chat. A punt is therefore NEVER evidence
+# about the account's plan: it means the tool mode was not invoked or
+# the protocol drifted, and it must never be learned as a block.
+_PUNT_PATTERNS = (
+    r"gemini_upsell_\w*_punt",
+    r"gemini_upsell",
+    r"to create (?:videos?|images?|music)[^.]{0,40}upgrade to a google ai plan",
+    r"upgrade to a google ai plan",
+    r"one\.google\.com/ai\?[^\s\"']*upsell",
+)
+
+
+def _is_upstream_punt(text, raw=""):
+    haystack = ((text or "") + "\n" + (raw or "")).lower()
+    return any(re.search(p, haystack) for p in _PUNT_PATTERNS)
+
+
 def _account_blocks(account):
     """Learned capability blocks still in force (expired ones dropped).
 
@@ -532,6 +588,10 @@ def _account_blocks(account):
         if not isinstance(block, dict):
             continue
         if ttl > 0 and (block.get("at") or 0) + ttl <= now:
+            continue
+        if _is_upstream_punt(str(block.get("reason") or "")):
+            # Heal blocks learned before tool mode existed: a punt
+            # upsell was never a plan verdict (see _PUNT_PATTERNS).
             continue
         active[name] = {"at": block.get("at"),
                         "reason": str(block.get("reason") or "")[:300]}
@@ -773,11 +833,13 @@ DEFAULT_CONFIG = {
     "update_check_repo": "PRIYAGDEV/Gemweb2api",
     "attachment_max_bytes": 52428800,  # 50 MB cap for PDF / audio attachments
     "diagnostics_timeout_sec": 5,      # doctor / diagnostics network probe
-    # Image / video generation. One upstream call each (no silent
-    # retries spending quota); video gets the long timeout because
-    # Gemini renders clips asynchronously.
+    # Image / video generation through Gemini Web's native tool
+    # modes. No silent retries spending quota (n>1 images are the
+    # separate requests the caller asked for); video is submitted
+    # once, then its saved conversation is polled.
     "image_timeout_sec": 300,
     "video_timeout_sec": 900,
+    "video_poll_interval_sec": 10,  # hNvQHb conversation polls; never resubmits
     "video_job_retention_days": 7,     # finished jobs kept in data/
     "generated_media_max_bytes": 26214400,  # 25 MB b64_json download cap
     # Google AI plans: best-effort detection from the signed-in app
@@ -990,11 +1052,12 @@ def _opener(extra_handlers=None):
     return urllib.request.build_opener(*handlers)
 
 
-def _gemini_headers(extra=None):
+def _gemini_headers(extra=None, referer_path="/app"):
     headers = {
         "Content-Type": "application/x-www-form-urlencoded",
         "Origin": GEMINI_ORIGIN,
-        "Referer": "%s%s/app" % (GEMINI_ORIGIN, _account_prefix()),
+        "Referer": "%s%s%s" % (GEMINI_ORIGIN, _account_prefix(),
+                               referer_path),
         "X-Same-Domain": "1",
         "User-Agent": USER_AGENT,
     }
@@ -1643,12 +1706,108 @@ def _stream_url():
     )
 
 
-def _build_payload(prompt, mode_id, think_mode, file_refs=None, extra_fields=None):
+# -- Native generation tool modes -------------------------------------------
+# Clean-room protocol facts (no code copied; see README credits):
+#  * Images, live-checked 2026-12-09 against web build
+#    boq_gemini-web-uiserver_20261208.07_p0 (mmmahne/nano-banana3-skill,
+#    references/web-protocol.md; that repo has no licence file, so only
+#    the documented slot FACTS are used): inner[49]=14
+#    (FEATURE_MODE_IMAGE_GENERATION; Deep Research 1, video 11, music
+#    21), inner[55]=[[aspect_option, 65]] composer options (aspect ids
+#    below; 64=GIF, 65=Image), message inner[0][9][6]=
+#    [null, [null, aspect, 2, 1]] (format enum 2=Image, count 1 -- the
+#    count option still returned one image, so n>1 is separate
+#    requests), Referer /image. Format 1 (GIF) was broken upstream.
+#  * Videos (recent gemini-web-to-api docs/video-generation.md, plus a
+#    July 2026 capture diff): inner[49]=11, inner[55]=[[16]] landscape
+#    / [[17]] portrait, inner[0][9][6]=[[null,null,null,1|2]], saved
+#    conversation always, Referer /videos, result polled from history
+#    with hNvQHb. The July capture pairs landscape 16:9 (inner[55]=
+#    [[16]]) with media enum 1, and the recent doc lists 1|2 in
+#    landscape|portrait order, so 1=landscape, 2=portrait. That capture
+#    also had inner[54]=[] on video, kept here.
+#  * inner[17] decision: older proxies (this one included, for chat)
+#    call it "thinking depth", but multiple captures show it is the
+#    TURN INDEX -- [[0]] first turn, [[1]] the follow-up carrying a
+#    conversation id (HanaokaYuzu/Gemini-API issue 254;
+#    zexadev/gemini-web2api-go README). That also explains the July
+#    diff's image [[0]] vs video [[1]]: its video capture was a
+#    follow-up turn, not a media selector. Generation here is always
+#    a fresh conversation, so tool mode sends [[0]]. Chat keeps its
+#    existing think values untouched (live-proven for this project;
+#    changing chat is a separate, testable decision).
+#  * Conflict on record: the July devlog claimed inner[49] was a turn
+#    counter whose setting caused BardError 1053 and that video needed
+#    a primed conversation. The December bundle enum
+#    (FEATURE_MODE_IMAGE_GENERATION=14, live) and the recent video doc
+#    (49=11, fresh saved conversation) supersede it. If 1053 ever
+#    comes back we report it clearly with the capture helper and do
+#    NOT blind-retry at quota cost.
+_IMAGE_ASPECT_OPTION_IDS = {"9:16": 59, "3:4": 60, "1:1": 61,
+                            "4:3": 62, "16:9": 63}
+_FEATURE_MODE_IMAGE = 14
+_FEATURE_MODE_VIDEO = 11
+
+
+def _media_tool_request(kind, opts):
+    """The tool-mode descriptor _build_payload shapes slots from."""
+    request = dict(opts or {})
+    request["kind"] = kind
+    return request
+
+
+def _apply_media_tool_mode(inner, media_request):
+    """Write the native Images/Videos tool slots into a payload."""
+    kind = media_request.get("kind")
+    aspect = media_request.get("aspect_ratio")
+    inner[17] = [[0]]  # fresh conversation turn index (see above)
+    message = inner[0]
+    while len(message) < 10:
+        message.append(None)
+    extras = [None] * 7
+    message[9] = extras
+    if kind == "image":
+        inner[49] = _FEATURE_MODE_IMAGE
+        option_ids = []
+        if aspect in _IMAGE_ASPECT_OPTION_IDS:
+            option_ids.append(_IMAGE_ASPECT_OPTION_IDS[aspect])
+        option_ids.append(65)  # Format: Image (never 64/GIF)
+        inner[55] = [option_ids]
+        extras[6] = [None, [None, aspect if aspect in
+                            _IMAGE_ASPECT_OPTION_IDS else None, 2, 1]]
+    elif kind == "video":
+        inner[49] = _FEATURE_MODE_VIDEO
+        inner[54] = []
+        # Only Landscape/Portrait buttons exist upstream. 1:1 (and no
+        # aspect) runs the landscape tool; the square framing ask
+        # travels in the prompt and Gemini decides the final frame.
+        portrait = aspect == "9:16"
+        inner[55] = [[17 if portrait else 16]]
+        extras[6] = [[None, None, None, 2 if portrait else 1]]
+        # The finished clip is read back from conversation history, so
+        # a video conversation is ALWAYS saved, whatever
+        # temporary_chats says for chat.
+        inner[41] = [2]
+        inner[45] = None
+    return inner
+
+
+def _media_referer_path(media_request):
+    if not media_request:
+        return "/app"
+    return "/videos" if media_request.get("kind") == "video" else "/image"
+
+
+def _build_payload(prompt, mode_id, think_mode, file_refs=None,
+                   extra_fields=None, media_request=None):
     """Build the form-encoded StreamGenerate request body.
 
     `inner` mirrors the Gemini Web frontend request: index 0 holds the
-    prompt (plus uploaded file refs), 17 the thinking depth, 59 a request
-    UUID, 79 the model category, 41/45 the chat-persistence flags.
+    prompt (plus uploaded file refs), 17 the thinking depth / turn
+    index, 59 a request UUID, 79 the model category, 41/45 the
+    chat-persistence flags. `media_request` additionally writes the
+    native Images/Videos tool slots (49/55/message[9][6]) -- without
+    them Gemini treats generation as chat and punts with an upsell.
     """
     inner = [None] * 102
     if file_refs:
@@ -1679,11 +1838,13 @@ def _build_payload(prompt, mode_id, think_mode, file_refs=None, extra_fields=Non
     if extra_fields:
         for key, value in extra_fields.items():
             inner[key] = value
+    if media_request:
+        # Last, so a model cfg "extra" can never un-invoke the tool.
+        _apply_media_tool_mode(inner, media_request)
     params = {"f.req": json.dumps([None, json.dumps(inner)])}
     if CONFIG.get("xsrf_token"):
         params["at"] = CONFIG["xsrf_token"]
     return urllib.parse.urlencode(params)
-
 
 def _clean_text(text, strip=True):
     text = re.sub(
@@ -1691,6 +1852,9 @@ def _clean_text(text, strip=True):
         "", text, flags=re.DOTALL,
     )
     text = re.sub(r"http://googleusercontent\.com/card_content/\d+\n?", "", text)
+    # Image-studio placeholders, e.g. "_1132 <StyleElicitation />".
+    text = re.sub(r"_\d+\s*<[A-Za-z][\w-]*\s*/>\n?", "", text)
+    text = re.sub(r"<StyleElicitation\s*/>\n?", "", text)
     return text.strip() if strip else text
 
 
@@ -1736,10 +1900,10 @@ def extract_response_text(raw):
     return _clean_text(best)
 
 
-def _post_stream(body, timeout):
+def _post_stream(body, timeout, referer_path="/app"):
     """POST to StreamGenerate and return the raw response object."""
     url = _stream_url()
-    headers = _gemini_headers()
+    headers = _gemini_headers(referer_path=referer_path)
     req = urllib.request.Request(url, data=body.encode(), headers=headers, method="POST")
     return _opener().open(req, timeout=timeout)
 
@@ -1806,7 +1970,8 @@ def generate_stream(prompt, mode_id, think_mode, file_refs=None, extra_fields=No
 # Multimodal — resumable image upload to Gemini Web
 # ---------------------------------------------------------------------------
 
-_page_tokens = {"tokens": {}, "ts": 0}
+_page_tokens_cache = {}   # "account_id|auth_user" -> {"tokens", "ts"}
+_page_tokens_lock = threading.Lock()
 
 
 def _detect_mime(data, fallback="image/png"):
@@ -1831,14 +1996,25 @@ def _detect_mime(data, fallback="image/png"):
     return fallback
 
 
-def _page_tokens():
-    """Scrape WIZ_global_data tokens from the Gemini app page (cached 10 min)."""
+def _page_tokens(force=False):
+    """WIZ_global_data tokens from the signed-in Gemini page.
+
+    Cached 10 minutes PER ACCOUNT + AUTH USER (a dict, not the old
+    single slot -- and not shadowed by this function's own name, which
+    made every upload crash): accounts sharing one browser profile
+    still get their own /u/N/ page and their own tokens. Keys:
+    push_id (qKIAYe) and pctx (Ylro7b) for uploads; at (SNlM0e),
+    f_sid (FdrFJe) and bl (cfb2h) for batchexecute. thykhd is kept
+    only as a legacy fallback for at.
+    """
     now = time.time()
     cache_key = "%s|%s" % ((_ctx_account() or {}).get("id", ""),
                            _effective_auth_user())
-    if (now - _page_tokens["ts"] < 600 and _page_tokens["tokens"]
-            and _page_tokens.get("key") == cache_key):
-        return _page_tokens["tokens"]
+    with _page_tokens_lock:
+        cached = _page_tokens_cache.get(cache_key) or {}
+        if (not force and now - cached.get("ts", 0) < 600
+                and cached.get("tokens")):
+            return dict(cached["tokens"])
     tokens = {}
     try:
         cookie_str, sapisid = load_cookie()
@@ -1854,19 +2030,19 @@ def _page_tokens():
         )
         resp = _opener().open(req, timeout=30)
         html = resp.read().decode("utf-8", errors="replace")
-        for key, pattern in (
-            ("push_id", r'"qKIAYe":"([^"]+)"'),
-            ("pctx", r'"Ylro7b":"([^"]+)"'),
-            ("at", r'"thykhd":"([^"]+)"'),
-        ):
-            match = re.search(pattern, html)
+        for key, wiz in (("push_id", "qKIAYe"), ("pctx", "Ylro7b"),
+                         ("at", "SNlM0e"), ("f_sid", "FdrFJe"),
+                         ("bl", "cfb2h"), ("thykhd", "thykhd")):
+            match = re.search(r'"%s"\s*:\s*"([^"]+)"' % wiz, html)
             if match:
                 tokens[key] = match.group(1)
+        if "at" not in tokens and tokens.get("thykhd"):
+            tokens["at"] = tokens["thykhd"]
     except Exception as exc:  # noqa: BLE001 - uploads fall back to defaults
         log("Page token fetch failed: %s" % exc)
-    _page_tokens.update({"tokens": tokens, "ts": now, "key": cache_key})
+    with _page_tokens_lock:
+        _page_tokens_cache[cache_key] = {"tokens": tokens, "ts": now}
     return tokens
-
 
 def _fetch_url_bytes(url, max_bytes=None):
     """Fetch a remote media URL with the SSRF guard.
@@ -1961,6 +2137,10 @@ def upload_media(media_bytes, filename="media", mime_type=None):
         start_headers["Cookie"] = cookie_str
     if sapisid:
         start_headers["Authorization"] = make_sapisidhash(sapisid)
+    if _effective_auth_user():
+        # Same-browser accounts share cookies; the index is what
+        # attaches the upload to the leased account, not the default.
+        start_headers["X-Goog-AuthUser"] = _effective_auth_user()
 
     req = urllib.request.Request(
         "https://content-push.googleapis.com/upload/",
@@ -1977,6 +2157,8 @@ def upload_media(media_bytes, filename="media", mime_type=None):
         "Content-Type": "application/octet-stream",
         "User-Agent": USER_AGENT,
     }
+    if _effective_auth_user():
+        upload_headers["X-Goog-AuthUser"] = _effective_auth_user()
     req2 = urllib.request.Request(
         upload_url, data=media_bytes, headers=upload_headers, method="POST"
     )
@@ -2159,33 +2341,27 @@ def _run_chat(model_name, messages, tools=None, tool_choice=None,
 #
 # Protocol approach, and its limits, stated plainly:
 #
-# Gemini Web has no documented generation API. What is established from
-# the web app's own behaviour and public reverse-engineering write-ups
-# is that generation happens INSIDE the same signed-in chat session and
-# the same StreamGenerate call this gateway already speaks: ask in
-# natural language ("generate an image of ...") and the response
-# carries the finished media as Google CDN URLs (generated images at
-# lh3.googleusercontent.com/gg-dl/... or /gg/..., finished videos at
-# *.usercontent.google.com/download?...filename=video.mp4, sometimes
-# double-escaped), next to a placeholder like
-# googleusercontent.com/image_generation_content/0 in the reply text.
-# Public notes disagree about undocumented "media tool" payload slots
-# (and wrong values there are reported to make Google reject the whole
-# request), so this gateway does NOT guess at speculative flags: it
-# sends a well-formed generation prompt naming the requested model and
-# options through the leased account's session, uploads edit/reference
-# images through the existing resumable upload, and then extracts media
-# from the FULL raw response rather than one fragile positional slot.
+# Gemini Web has no documented generation API, but the Images/Videos
+# tools DO have evidenced payload slots in the same StreamGenerate
+# call chat uses (full facts + sources above _apply_media_tool_mode).
+# The first build here sent generation as a natural-language chat
+# prompt instead, and a confirmed Pro account got Gemini's generic
+# "upgrade to a Google AI plan" punt live (2026-12-11) -- the tool
+# was never invoked. Now the tool mode, composer options and message
+# media slots are written, the prompt goes up mostly clean, edits
+# upload through the resumable upload, media is extracted from the
+# FULL raw response (lh3.../gg-dl images, *.usercontent.google.com
+# video downloads, sometimes double-escaped), and video is submitted
+# once then polled from saved history (hNvQHb).
 #
-# Consequences, honestly: Google decides the exact sub-model behind the
-# chat surface, so "nano-banana-2.1" is a request, not a guarantee;
-# video is asynchronous upstream, so a request can come back "still
-# generating" with no URL yet; Veo lives in Flow / the Gemini API and
-# may simply not be reachable through web cookies. Every one of those
-# outcomes is reported as a clear error naming the likely cause. Media
-# is never fabricated, and a text-only reply is never dressed up as a
-# success. Live generation cannot be verified in a sandbox without a
-# signed-in account — a real Windows account is the real test.
+# Consequences, honestly: Google decides the exact sub-model behind
+# the tool and the final video shape; Veo may not be reachable through
+# web cookies; Flow (real pickers) is reCAPTCHA-protected and stays a
+# designed, not-connected backend. A punt is protocol, never a plan
+# verdict. Media is never fabricated. Live generation cannot be
+# verified in a sandbox without a signed-in account -- a real Windows
+# account is the real test, and tools/capture_protocol.py exists for
+# the day Google moves the slots.
 # ---------------------------------------------------------------------------
 
 MEDIA_INPUT_MAX_BYTES = 25 * 1024 * 1024   # per edit / reference image
@@ -2202,6 +2378,61 @@ GOOGLE_MEDIA_HOST_SUFFIXES = (
     "usercontent.google.com",     # contribution/work download URLs
     "storage.googleapis.com",     # signed Google storage objects
 )
+
+
+def _resolve_backend(body, name, cfg):
+    """backend=gemini|flow for a generation request (default gemini).
+
+    Flow is designed, not connected, so asking for it is a clear 503
+    -- never a silent Gemini substitution, never fake Flow media.
+    Veo ids stay reachable on the default Gemini backend (Gemini's
+    own Videos tool may serve them; Google decides the sub-model).
+    Credit guardrail for the future backend, recorded here so it
+    cannot be forgotten: Flow video spends MONTHLY credits (Pro is
+    about 1,000/month; Nano Banana 3 reportedly spends none), so a
+    Flow job must quote/confirm the credit cost before spending and
+    must never auto-retry a submission.
+    """
+    backend = str((body or {}).get("backend") or "gemini").strip().lower()
+    if backend in ("gemini", "gemini-web", "web", ""):
+        return "gemini"
+    if backend != "flow":
+        raise ValueError("backend must be 'gemini' (default) or 'flow'")
+    if name not in _FLOW_MODELS:
+        raise ValueError(
+            "%s is not a Google Flow model here; Flow models: %s"
+            % (name, ", ".join(sorted(_FLOW_MODELS))))
+    raise GatewayError(
+        "The Google Flow backend is not connected in this build. "
+        "Flow (%s, real model pickers, ingredients/extend/upscale) "
+        "protects generation with reCAPTCHA Enterprise and refuses "
+        "requests that do not come from its own UI, so this gateway "
+        "will not fake Flow API calls with your cookies. The designed "
+        "backend drives your own logged-in browser through the "
+        "extension (README: \"Google Flow\"), with a credit quote "
+        "before any video spends monthly Flow credits. Until it "
+        "lands, use backend=\"gemini\" (the default) or make it at "
+        "flow.google.com yourself." % _FLOW_MODELS[name],
+        status=503, code="flow_not_connected")
+
+
+def _backends_status():
+    return {
+        "gemini": {"connected": bool(_healthy_accounts(load_accounts())),
+                   "label": "Gemini Web tool mode",
+                   "notes": "Native Images/Videos tools through the "
+                            "signed-in session; Google picks the "
+                            "exact sub-model."},
+        "flow": {"connected": False, "label": "Google Flow (browser)",
+                 "models": dict(_FLOW_MODELS),
+                 "notes": "Designed, not connected: Flow generation "
+                          "is reCAPTCHA-Enterprise protected, so the "
+                          "backend must drive your own logged-in "
+                          "browser UI via the extension. Flow video "
+                          "spends monthly credits and will quote the "
+                          "cost first; submissions are never "
+                          "auto-retried. See README."},
+    }
 
 
 def _resolve_media_model(name, kind):
@@ -2741,6 +2972,8 @@ def _chat_account_filter(cfg):
 def _learn_capability_block(account, capability, reason):
     if not account or not account.get("id"):
         return
+    if _is_upstream_punt(str(reason or "")):
+        return  # a punt upsell is protocol, never a plan verdict
     fresh = next((a for a in load_accounts() if a["id"] == account["id"]),
                  account)
     blocks = dict(fresh.get("capability_blocks") or {})
@@ -2771,68 +3004,77 @@ def _learn_capability_success(account, capability):
 # -- Upstream generation -----------------------------------------------------
 
 def _image_generation_prompt(name, cfg, opts, edit=False, input_count=0):
-    display = cfg.get("display_name", name)
-    lines = []
+    """The user's prompt, mostly clean.
+
+    Tool mode (inner[49]=14) already says "make an image", the aspect
+    buttons carry the ratio and the format slot says Image -- the old
+    giant "Generate an image using X. Requirements: ..." chat prompt
+    is exactly what made Gemini answer as chat. Only options with no
+    slot travel as words, concisely: transparency (prompt wording is
+    the evidenced route to a real alpha PNG), resolution, style,
+    quality. The sub-model name stays out: Google picks it.
+    """
     if edit:
-        lines.append("Edit the attached image%s using %s."
-                     % ("s" if input_count > 1 else "", display))
-        lines.append("Keep everything the instruction does not mention "
-                     "unchanged.")
+        text = ("Edit the attached image%s: %s\nKeep everything the "
+                "instruction does not mention unchanged."
+                % ("s" if input_count > 1 else "", opts["prompt"]))
     else:
-        lines.append("Generate an image using %s." % display)
-    lines += ["", opts["prompt"], "", "Requirements:"]
-    lines.append("- Create exactly %d separate image%s."
-                 % (opts["n"], "s" if opts["n"] > 1 else ""))
-    if opts.get("aspect_ratio"):
-        lines.append("- Aspect ratio: %s." % opts["aspect_ratio"])
-    if opts.get("resolution"):
-        lines.append("- Resolution: %s." % opts["resolution"])
+        text = opts["prompt"]
+    additions = []
     if opts.get("transparent_background"):
-        lines.append("- Transparent background (PNG with a real alpha "
-                     "channel, no backdrop).")
+        additions.append(
+            "Isolated on a transparent background, PNG with a real "
+            "alpha channel, zero white outline, zero outer glow, "
+            "zero drop shadow.")
+    if opts.get("resolution"):
+        additions.append("Resolution: %s." % opts["resolution"])
     if opts.get("style"):
-        lines.append("- Style: %s." % opts["style"])
+        additions.append("Style: %s." % opts["style"])
     if opts.get("quality") and opts["quality"] != "auto":
-        lines.append("- Quality: %s." % opts["quality"])
-    lines.append("- Actually generate the image%s now. Do not describe "
-                 "what you would make, do not ask questions, and do not "
-                 "return code, ASCII art or links to existing photos."
-                 % ("s" if opts["n"] > 1 else ""))
-    return "\n".join(lines)
+        additions.append("Quality: %s." % opts["quality"])
+    return "\n".join([text] + additions)
 
 
 def _video_generation_prompt(name, cfg, opts, input_count=0):
-    display = cfg.get("display_name", name)
-    lines = ["Generate a video using %s." % display]
+    """Clean prompt for the Videos tool (inner[49]=11).
+
+    Orientation is a slot; duration / resolution / audio have no
+    evidenced web slots, so they travel as one concise line and
+    Gemini decides the final clip (about 10s, 1280x720 or 720x1280,
+    with audio, per the recent public doc). 1:1 has no native
+    button: landscape tool + a square-framing ask.
+    """
+    text = opts["prompt"]
+    additions = []
     if input_count:
-        lines.append("Use the attached image%s as the reference / "
-                     "starting frame." % ("s" if input_count > 1 else ""))
-    lines += ["", opts["prompt"], "", "Requirements:",
-              "- Duration: %d seconds." % opts["duration"]]
-    if opts.get("aspect_ratio"):
-        lines.append("- Aspect ratio: %s." % opts["aspect_ratio"])
+        additions.append("Use the attached image%s as the reference / "
+                         "starting frame."
+                         % ("s" if input_count > 1 else ""))
+    if opts.get("aspect_ratio") == "1:1":
+        additions.append("Square 1:1 framing, subject centred with "
+                         "room to crop square.")
+    bits = ["about %d seconds" % opts["duration"]]
     if opts.get("resolution"):
-        lines.append("- Resolution: %s." % opts["resolution"])
-    lines.append("- Audio: %s." % ("include natural audio"
-                                   if opts.get("audio") else "no audio"))
-    lines.append("- Actually generate the video now. Do not describe a "
-                 "storyboard, do not ask questions, and do not return a "
-                 "still image instead.")
-    return "\n".join(lines)
+        bits.append(opts["resolution"])
+    bits.append("with natural audio" if opts.get("audio") else "no audio")
+    additions.append("Video: %s." % ", ".join(bits))
+    return "\n".join([text] + additions)
 
-
-def _media_upstream(prompt, cfg, file_refs=None, timeout=None):
-    """ONE StreamGenerate call for generation; returns the raw body.
+def _media_upstream(prompt, cfg, file_refs=None, timeout=None,
+                    media_request=None):
+    """ONE StreamGenerate call in native tool mode; returns the raw body.
 
     This is the single mockable upstream seam for tests. Deliberately
     no automatic retries: a retry can spend a second image/video from
     the account's quota for a request Google may already have accepted.
+    `media_request` carries the Images/Videos slots and picks the
+    /image or /videos Referer (auth-user prefix included).
     """
     body = _build_payload(prompt, cfg["mode"], cfg["think"], file_refs,
-                          cfg.get("extra"))
-    resp = _post_stream(body, timeout or CONFIG.get("request_timeout_sec", 180))
+                          cfg.get("extra"), media_request=media_request)
+    resp = _post_stream(body, timeout or CONFIG.get("request_timeout_sec", 180),
+                        referer_path=_media_referer_path(media_request))
     return resp.read().decode("utf-8", errors="replace")
-
 
 def _unescape_upstream(raw):
     """Undo JSON escaping at any depth (finished-video URLs are known
@@ -2968,18 +3210,35 @@ def _media_failure(name, cfg, kind, text, raw=""):
     display = cfg.get("display_name", name)
     lower = (text or "").lower()
     said = (" Gemini said: \"%s\"" % " ".join(text.split())[:240]) if text else ""
+    if _is_upstream_punt(text, raw):
+        # Before quota/paywall, always: this exact upsell was seen live
+        # on a confirmed Pro account when generation was sent as chat.
+        return (
+            "Gemini answered with its generic \"upgrade to a Google AI "
+            "plan\" upsell (the gemini_upsell punt) instead of running "
+            "the %s tool. That is NOT a verdict on this account's plan "
+            "-- it is what Gemini says when the generation tool mode "
+            "was not invoked, so either Google changed the web "
+            "protocol slots or this surface is not offered to the "
+            "session right now. Nothing was learned against the "
+            "account. Check the same account can make a %s at "
+            "gemini.google.com/%s in your browser; if it can, capture "
+            "that request with tools/capture_protocol.py (README: "
+            "\"If generation breaks\") and compare slots 49/55.%s"
+            % (kind, kind, "videos" if kind == "video" else "image", said),
+            "upstream_punt", False)
     if kind == "video" and (
             "generating your video" in lower or "check back" in lower
             or "video is being" in lower or "still generating" in lower
             or "video_gen_chip" in (raw or "")):
         return (
             "Gemini accepted the %s request and says the video is still "
-            "generating, but no finished video URL came back in this "
-            "response. Video is asynchronous in Gemini Web: open "
-            "gemini.google.com with this account and the clip may appear "
-            "in the conversation there. The gateway does not guess at "
-            "undocumented polling slots, so it reports this honestly "
-            "instead of inventing a URL.%s" % (display, said),
+            "generating, but the response carried no finished video "
+            "and no conversation id to poll. Video is asynchronous in "
+            "Gemini Web: open gemini.google.com with this account and "
+            "the clip may appear in the conversation there. Nothing "
+            "was resubmitted, so no second quota unit was spent.%s"
+            % (display, said),
             "upstream_pending", False)
     # Quota first: 'you reached your limit, upgrade for more' is a
     # limit, not proof the plan lacks the capability.
@@ -3049,6 +3308,11 @@ def _download_generated_media(url, max_bytes=None):
     _assert_public_url(url)
     limit = max_bytes or CONFIG.get("generated_media_max_bytes",
                                     GENERATED_MEDIA_MAX_BYTES)
+    auth_user = _effective_auth_user()
+    session_bound = (parsed.hostname or "").lower().endswith(
+        "usercontent.google.com")
+    if session_bound and auth_user and "authuser=" not in (parsed.query or ""):
+        url = url + ("&" if parsed.query else "?") + "authuser=" + auth_user
 
     def _fetch(headers):
         req = urllib.request.Request(url, headers=headers)
@@ -3072,6 +3336,14 @@ def _download_generated_media(url, max_bytes=None):
             return b"".join(chunks), mime
 
     headers = {"User-Agent": USER_AGENT, "Referer": GEMINI_ORIGIN + "/"}
+    if auth_user:
+        headers["X-Goog-AuthUser"] = auth_user
+    if session_bound:
+        cookie_str, sapisid = load_cookie()
+        if cookie_str:
+            headers["Cookie"] = cookie_str
+        if sapisid:
+            headers["Authorization"] = make_sapisidhash(sapisid)
     try:
         return _fetch(headers)
     except urllib.error.HTTPError as exc:
@@ -3102,14 +3374,135 @@ def _download_generated_media(url, max_bytes=None):
                            status=502, code="media_download_failed")
 
 
-def _run_media_generation(kind, name, cfg, prompt, inputs, account_filter,
-                          timeout=None):
-    """Lease an eligible account, upload inputs, generate ONCE, extract.
+# -- Video result polling (hNvQHb) -------------------------------------------
+# Facts: batchexecute transport + hNvQHb args captured from the app's
+# own XHR (AndrewDongminYoo/user-scripts blueprint, 2026-07-12:
+# ["c_<id>",10,null,1,[1],[4],null,1] -- some clients send [0] where
+# the capture has [1]; the captured form wins), tokens SNlM0e/FdrFJe/
+# cfb2h from WIZ_global_data, x-same-domain: 1. Recent video doc:
+# poll every 10s, finished card's download URL is on
+# contribution.usercontent.google.com. Polling only READS history;
+# the prompt is never resubmitted.
 
-    The concurrency slot is held only while the upstream call runs and
-    is always released. A clear paywall is learned per account; a gated
-    success confirms the capability; transient errors count as an
-    ordinary account failure and never change the plan.
+def _conversation_id_from_raw(raw):
+    """c_<hex> from a StreamGenerate body: structured first
+    (inner[1][0] in the wrb.fr lines), regex over the unescaped
+    body as fallback. None when Google sent no conversation."""
+    for line in (raw or "").split("\n"):
+        if '"wrb.fr"' not in line:
+            continue
+        try:
+            inner = json.loads(json.loads(line)[0][2])
+        except (ValueError, IndexError, TypeError):
+            continue
+        if isinstance(inner, list) and len(inner) > 1:
+            head = inner[1]
+            candidates = head if isinstance(head, list) else [head]
+            for cand in candidates:
+                if isinstance(cand, str) and re.fullmatch(
+                        r"c_[0-9a-f]{8,}", cand):
+                    return cand
+                if isinstance(cand, list):
+                    for sub in cand:
+                        if isinstance(sub, str) and re.fullmatch(
+                                r"c_[0-9a-f]{8,}", sub):
+                            return sub
+    match = re.search(r"\bc_[0-9a-f]{8,}\b", _unescape_upstream(raw or ""))
+    return match.group(0) if match else None
+
+
+def _read_conversation_raw(conversation_id, timeout=30):
+    """One hNvQHb batchexecute read of a saved conversation.
+
+    The mockable polling seam for tests. Auth-user aware end to end:
+    /u/N/ path, source-path, X-Goog-AuthUser, and that account's own
+    page tokens.
+    """
+    tokens = _page_tokens()
+    if not tokens.get("at") or not tokens.get("f_sid"):
+        tokens = _page_tokens(force=True)
+    if not tokens.get("at"):
+        raise RuntimeError(
+            "no signed-in page token (SNlM0e) for this account, so the "
+            "conversation cannot be polled -- the session may be stale")
+    prefix = _account_prefix()
+    query = urllib.parse.urlencode({
+        "rpcids": "hNvQHb",
+        "source-path": "%s/app" % prefix,
+        "bl": tokens.get("bl") or CONFIG["gemini_bl"],
+        "f.sid": tokens.get("f_sid", ""),
+        "hl": "en",
+        "_reqid": int(time.time()) % 1000000,
+        "rt": "c",
+    })
+    args = [conversation_id, 10, None, 1, [1], [4], None, 1]
+    body = urllib.parse.urlencode({
+        "f.req": json.dumps([[["hNvQHb", json.dumps(args), None,
+                               "generic"]]]),
+        "at": tokens["at"],
+    })
+    req = urllib.request.Request(
+        "%s%s/_/BardChatUi/data/batchexecute?%s"
+        % (GEMINI_ORIGIN, prefix, query),
+        data=body.encode(),
+        headers=_gemini_headers(
+            {"Content-Type": "application/x-www-form-urlencoded;charset=UTF-8"}),
+        method="POST")
+    resp = _opener().open(req, timeout=timeout)
+    return resp.read().decode("utf-8", errors="replace")
+
+
+def _poll_video_conversation(conversation_id, timeout, initial_text="",
+                             interval=None, sleep_fn=None, clock=None):
+    """Poll history until the clip appears. Returns (media, polls,
+    last_error); media is None on timeout. Injectable interval /
+    sleep / clock so tests run instantly with no network. A failed
+    poll read is remembered and retried -- reads are free, unlike
+    the submission, which is never repeated."""
+    if interval is None:
+        try:
+            interval = float(CONFIG.get("video_poll_interval_sec", 10))
+        except (TypeError, ValueError):
+            interval = 10.0
+    sleep_fn = sleep_fn or time.sleep
+    clock = clock or time.monotonic
+    deadline = clock() + max(0.0, float(timeout or 0))
+    polls, last_error = 0, ""
+    while True:
+        remaining = deadline - clock()
+        if polls and remaining <= 0:
+            break
+        if interval > 0:
+            sleep_fn(min(interval, max(0.0, remaining)) if polls or remaining > 0 else 0)
+        polls += 1
+        try:
+            raw = _read_conversation_raw(conversation_id)
+            media = _extract_generated_media(raw, "video")
+        except Exception as exc:  # noqa: BLE001 - a read may be retried
+            last_error = str(exc)
+            media = None
+        if media and (media["urls"] or media["inline"]):
+            # History text slots differ from StreamGenerate's; the
+            # submission's own reply is the trustworthy caption.
+            media["text"] = initial_text or media["text"]
+            return media, polls, last_error
+        if clock() >= deadline:
+            break
+    return None, polls, last_error
+
+
+def _run_media_generation(kind, name, cfg, prompt, inputs, account_filter,
+                          timeout=None, media_request=None):
+    """Lease an eligible account, upload inputs, generate, extract.
+
+    Images: the tool returns one image per request (live evidence),
+    so n>1 is up to n SEQUENTIAL requests -- exactly what the caller
+    asked to spend, never a silent retry of a failed one. The first
+    failure stops the run; images already made are returned with a
+    partial_error instead of being thrown away. Video: submitted
+    ONCE, then the saved conversation is polled (reads only).
+    A clear paywall is learned per account; a punt, quota, 1053 or
+    transient error never downgrades an account's plan.
     """
     account = _acquire_account(account_filter=account_filter)
     _ctx_set(account=account,
@@ -3120,43 +3513,127 @@ def _run_media_generation(kind, name, cfg, prompt, inputs, account_filter,
         if inputs and len(refs or []) != len(inputs):
             raise GatewayError(
                 "Could not upload every input image to Gemini Web "
-                "(%d of %d). The account session may be stale — Renew "
-                "it in the dashboard — or a remote image URL could not "
+                "(%d of %d). The account session may be stale -- Renew "
+                "it in the dashboard -- or a remote image URL could not "
                 "be fetched." % (len(refs or []), len(inputs)),
                 status=502, code="media_upload_failed")
-        try:
-            raw = _media_upstream(prompt, cfg, refs, timeout=timeout)
-        except Exception as exc:  # noqa: BLE001
-            _note_account_result(account, False, error=str(exc))
-            raise GatewayError(
-                "Gemini Web %s request failed: %s. Check the account "
-                "session (Renew it), your connection, and try again."
-                % (kind, exc), status=502, code="upstream_error")
-        try:
-            media = _extract_generated_media(raw, kind)
-        except RuntimeError as exc:  # BardErrorInfo and friends
-            _note_account_result(account, False, error=str(exc))
-            raise GatewayError(
-                "Gemini Web rejected the %s request (%s). The session "
-                "may be stale (Renew the account), the plan may not "
-                "include %s, or Google changed the web protocol."
-                % (kind, exc, cfg.get("display_name", name)),
-                status=502, code="upstream_error")
-        if not media["urls"] and not media["inline"]:
+
+        def _once(call_timeout):
+            try:
+                raw = _media_upstream(prompt, cfg, refs,
+                                      timeout=call_timeout,
+                                      media_request=media_request)
+            except Exception as exc:  # noqa: BLE001
+                _note_account_result(account, False, error=str(exc))
+                raise GatewayError(
+                    "Gemini Web %s request failed: %s. Check the account "
+                    "session (Renew it), your connection, and try again."
+                    % (kind, exc), status=502, code="upstream_error")
+            try:
+                return raw, _extract_generated_media(raw, kind)
+            except RuntimeError as exc:  # BardErrorInfo and friends
+                if "1053" in str(exc):
+                    # The one error the July capture tied to tool-mode
+                    # slots in a fresh conversation. Protocol, not the
+                    # account: no cooldown, no block, no blind retry.
+                    raise GatewayError(
+                        "Gemini rejected the %s tool request with "
+                        "BardErrorInfo [1053]. Public captures tie 1053 "
+                        "to generation slot drift (inner[49]/turn "
+                        "shape), not to your plan or cookies, and the "
+                        "gateway will not blind-retry it at quota cost. "
+                        "Make one %s at gemini.google.com/%s in your "
+                        "browser, capture it with "
+                        "tools/capture_protocol.py (README: \"If "
+                        "generation breaks\"), and the slots can be "
+                        "corrected from the redacted output."
+                        % (kind, kind,
+                           "videos" if kind == "video" else "image"),
+                        status=502, code="upstream_protocol_error")
+                _note_account_result(account, False, error=str(exc))
+                raise GatewayError(
+                    "Gemini Web rejected the %s request (%s). The session "
+                    "may be stale (Renew the account), or Google changed "
+                    "the web protocol." % (kind, exc),
+                    status=502, code="upstream_error")
+
+        def _fail(media, raw):
             message, code, paywall = _media_failure(
                 name, cfg, kind, media["text"], raw)
             if paywall:
                 _learn_capability_block(
                     account, _capability_for_model(name, cfg),
                     media["text"][:200] or message)
-            raise GatewayError(message, status=502, code=code)
+            return GatewayError(message, status=502, code=code)
+
+        if kind == "video":
+            budget = timeout or CONFIG.get("video_timeout_sec", 900)
+            raw, media = _once(min(int(budget), 300))
+            if not media["urls"] and not media["inline"]:
+                _msg, code, _pay = _media_failure(
+                    name, cfg, kind, media["text"], raw)
+                conversation = None
+                if code not in ("upstream_punt", "upstream_quota",
+                                "upstream_paywall"):
+                    conversation = _conversation_id_from_raw(raw)
+                if not conversation:
+                    raise _fail(media, raw)
+                found, polls, last_error = _poll_video_conversation(
+                    conversation, budget, initial_text=media["text"])
+                if found is None:
+                    link = "%s%s/app/%s" % (GEMINI_ORIGIN,
+                                            _account_prefix(),
+                                            conversation[2:])
+                    raise GatewayError(
+                        "Gemini accepted the video and saved the "
+                        "conversation, but no finished clip appeared "
+                        "after %d history poll(s) over %ss. It may "
+                        "still finish there: %s -- open it with this "
+                        "account before submitting again, because a "
+                        "new submission spends another video from the "
+                        "quota.%s"
+                        % (polls, budget, link,
+                           (" Last poll error: %s" % last_error)
+                           if last_error else ""),
+                        status=502, code="upstream_pending")
+                media = found
+        else:
+            wanted = max(1, int((media_request or {}).get("n") or 1))
+            media = {"urls": [], "inline": [], "text": ""}
+            for attempt in range(wanted):
+                if len(media["urls"]) + len(media["inline"]) >= wanted:
+                    break
+                try:
+                    raw, got = _once(timeout)
+                except GatewayError as exc:
+                    if attempt and (media["urls"] or media["inline"]):
+                        media["partial_error"] = {"message": exc.message,
+                                                  "code": exc.code}
+                        break
+                    raise
+                if not got["urls"] and not got["inline"]:
+                    error = _fail(got, raw)
+                    if media["urls"] or media["inline"]:
+                        media["partial_error"] = {"message": error.message,
+                                                  "code": error.code}
+                        break
+                    raise error
+                new = [u for u in got["urls"] if u not in media["urls"]]
+                media["urls"].extend(new)
+                for item in got["inline"]:
+                    if item["b64"][:64] not in [i["b64"][:64]
+                                                for i in media["inline"]]:
+                        media["inline"].append(item)
+                        new.append(item)
+                media["text"] = media["text"] or got["text"]
+                if not new:
+                    break  # same image again: stop spending quota
         _note_account_result(account, True,
                              tokens=estimate_tokens(media["text"]))
         _learn_capability_success(account, _capability_for_model(name, cfg))
         return media, account
     finally:
         _release_account(account)
-
 
 # -- Video jobs ---------------------------------------------------------------
 # Persisted in data/video_jobs.json (atomic writes, 0600, no cookies, no
@@ -3259,14 +3736,15 @@ def _public_video_job(job):
 
 
 def _execute_video_job(job_id, name, cfg, prompt, inputs, account_filter,
-                       key_id=None, request_user=None):
+                       key_id=None, request_user=None, media_request=None):
     _ctx_set(account=None, account_id=None, model=name, key_id=key_id,
              request_user=request_user)
     _update_video_job(job_id, status="running")
     try:
         media, _account = _run_media_generation(
             "video", name, cfg, prompt, inputs, account_filter,
-            timeout=CONFIG.get("video_timeout_sec", 900))
+            timeout=CONFIG.get("video_timeout_sec", 900),
+            media_request=media_request)
         data = [{"url": url} for url in media["urls"]]
         if not data:
             for item in media["inline"]:
@@ -3881,6 +4359,9 @@ def _model_object(name, cfg, accounts=None):
         "plan_limits": _model_plan_limits(name, cfg),
         "available": available,
         "lock_reason": lock_reason,
+        "backend": cfg.get("backend", "gemini"),
+        "backends": list(cfg.get("backends") or ["gemini"]),
+        "flow_model": cfg.get("flow_model"),
         "base_url": _gateway_base_url(),
     }
     entry.update(supports)
@@ -4197,6 +4678,7 @@ class Handler(BaseHTTPRequestHandler):
                         "POST /v1/videos/generations",
                         "GET /v1/videos/{id}",
                         "GET /v1/plan",
+                        "GET /v1/backends",
                     ],
                 })
             if path.startswith("/v1") and not self._authorized():
@@ -4211,6 +4693,9 @@ class Handler(BaseHTTPRequestHandler):
                                     key=lambda s: s["name"])]})
             if path == "/v1/plan":
                 return self._handle_plan()
+            if path == "/v1/backends":
+                return self._send_json({"backends": _backends_status(),
+                                        "default": "gemini"})
             if path.startswith("/v1/videos/"):
                 return self._handle_video_get(
                     urllib.parse.unquote(path[len("/v1/videos/"):]).strip("/"))
@@ -4583,9 +5068,16 @@ class Handler(BaseHTTPRequestHandler):
                 if (existing and existing == identity
                         and not capture_cookies.normalise_auth_user(
                             account.get("auth_user"))):
+                    _update_account(account["id"], cookie=cookie)
+                    shared = _propagate_shared_cookie(
+                        cookie, exclude_id=account["id"],
+                        validated=best.get("validated"))
+                    account = next(a for a in load_accounts()
+                                   if a["id"] == account["id"])
                     return self._send_json({
                         "account": _public_account(account),
-                        "already_exists": True,
+                        "already_exists": True, "refreshed": True,
+                        "shared_accounts_refreshed": shared,
                         "source": "%s / %s" % (best["browser"], best["profile"]),
                         "browser": best["browser"],
                         "profile": best["profile"],
@@ -4666,6 +5158,19 @@ class Handler(BaseHTTPRequestHandler):
                 if (existing and existing == identity
                         and capture_cookies.normalise_auth_user(
                             account.get("auth_user")) == auth_user):
+                    # Re-import is a REFRESH, not a no-op: store the
+                    # newest set and heal every same-browser account.
+                    fields = {"cookie": cookie}
+                    if validated is True:
+                        fields.update({"status": "active", "failures": 0,
+                                       "cooldown_until": None,
+                                       "last_error": ""})
+                    _update_account(account["id"], **fields)
+                    shared = _propagate_shared_cookie(
+                        cookie, exclude_id=account["id"],
+                        validated=validated)
+                    account = next(a for a in load_accounts()
+                                   if a["id"] == account["id"])
                     public = _public_account(account)
                     return self._send_json({
                         "ok": True,
@@ -4673,10 +5178,14 @@ class Handler(BaseHTTPRequestHandler):
                         "label": account.get("label", ""),
                         "masked": public["cookie_preview"],
                         "validated": validated,
-                        "already_exists": True,
+                        "already_exists": True, "refreshed": True,
+                        "shared_accounts_refreshed": shared,
+                        "auth_user": auth_user,
                         "account": public,
                     }, status=200)
         account = add_account(label, cookie=cookie, auth_user=auth_user or None)
+        shared = _propagate_shared_cookie(cookie, exclude_id=account["id"],
+                                          validated=validated)
         _detect_plan_soon(account["id"])
         _audit("account.capture", account_id=account["id"], source="extension")
         log("Captured cookies from browser extension (validated=%s)" % validated)
@@ -4686,7 +5195,9 @@ class Handler(BaseHTTPRequestHandler):
             "label": account["label"],
             "masked": account["cookie_preview"],
             "validated": validated,
-            "already_exists": False,
+            "already_exists": False, "refreshed": False,
+            "shared_accounts_refreshed": shared,
+            "auth_user": auth_user,
             "account": account,
         }, status=201)
 
@@ -4960,6 +5471,7 @@ class Handler(BaseHTTPRequestHandler):
         _ctx_set(request_user=body.get("user"), model=name)
         if not self._model_allowed(name):
             return
+        _resolve_backend(body, name, cfg)
         opts = _validate_image_opts(body, cfg)
         inputs = _media_input_images(body, files) if (edit or files) else []
         if edit and not inputs:
@@ -4978,10 +5490,11 @@ class Handler(BaseHTTPRequestHandler):
                                           input_count=len(inputs))
         media, _account = _run_media_generation(
             "image", name, cfg, prompt, inputs, account_filter,
-            timeout=CONFIG.get("image_timeout_sec", 300))
-        # One upstream call, whatever it actually made: fewer than n is
-        # reported as-is (with a note), never padded or silently retried
-        # at the cost of more quota.
+            timeout=CONFIG.get("image_timeout_sec", 300),
+            media_request=_media_tool_request("image", opts))
+        # n sequential tool requests at most (one image each upstream):
+        # fewer than n is reported as-is, never padded, and a failed
+        # request is never silently retried at quota cost.
         items = []
         for url in media["urls"][:opts["n"]]:
             if opts["response_format"] == "b64_json":
@@ -4998,14 +5511,19 @@ class Handler(BaseHTTPRequestHandler):
                 items.append({"url": "data:%s;base64,%s"
                                      % (item["mime"], item["b64"])})
         response = {"created": int(time.time()), "model": name,
+                    "backend": "gemini",
                     "data": items, "text": media["text"]}
+        if media.get("partial_error"):
+            response["partial_error"] = media["partial_error"]
         if fallback:
             response["fallback"] = fallback
         if len(items) < opts["n"]:
             response["note"] = (
-                "Gemini returned %d image(s) of the %d requested; the "
-                "gateway returns what actually came back instead of "
-                "spending more of the account's quota on silent retries."
+                "Gemini returned %d image(s) of the %d requested "
+                "(the Images tool makes one per request, and the run "
+                "stopped at the first failure or repeat); the gateway "
+                "returns what actually came back instead of spending "
+                "more of the account's quota on silent retries."
                 % (len(items), opts["n"]))
         return self._send_json(response)
 
@@ -5015,6 +5533,7 @@ class Handler(BaseHTTPRequestHandler):
         _ctx_set(request_user=body.get("user"), model=name)
         if not self._model_allowed(name):
             return
+        _resolve_backend(body, name, cfg)
         opts = _validate_video_opts(body, cfg)
         inputs = _media_input_images(
             body, files, keys=("image", "images", "reference_images"))
@@ -5048,7 +5567,8 @@ class Handler(BaseHTTPRequestHandler):
             target=_execute_video_job,
             args=(job["id"], name, cfg, prompt, inputs, account_filter),
             kwargs={"key_id": getattr(self, "_key_id", None),
-                    "request_user": body.get("user")},
+                    "request_user": body.get("user"),
+                    "media_request": _media_tool_request("video", opts)},
             daemon=True, name="video-%s" % job["id"])
         worker.start()
         if not _opt_bool(body.get("wait"), False):
@@ -5878,6 +6398,37 @@ def _bulk_import_error(cookie):
     return None
 
 
+def _propagate_shared_cookie(cookie, exclude_id=None, validated=None):
+    """Refresh every same-browser account with the newest cookie set.
+
+    Accounts signed in to ONE browser profile share one cookie stack;
+    /u/N/ is the only difference. So a re-import (or a validated
+    keepalive) of any of them heals all of them: every stored account
+    whose session identity (SAPISID hash) matches gets the new set.
+    If Google rotated SAPISID itself the identity will not match and
+    each account needs one fresh import -- the README says so.
+    Returns how many other accounts were refreshed.
+    """
+    if not cookie or capture_cookies is None:
+        return 0
+    identity = capture_cookies.cookie_identity(cookie)
+    if not identity:
+        return 0
+    refreshed = 0
+    for account in load_accounts():
+        if account["id"] == exclude_id or not (account.get("cookie") or ""):
+            continue
+        if capture_cookies.cookie_identity(account["cookie"]) != identity:
+            continue
+        fields = {"cookie": cookie}
+        if validated is True and account.get("status") == "expired":
+            fields.update({"status": "active", "failures": 0,
+                           "cooldown_until": None, "last_error": ""})
+        _update_account(account["id"], **fields)
+        refreshed += 1
+    return refreshed
+
+
 def add_account(label, cookie="", cookie_file=None, auth_user=None):
     """Create an account. Returns the public (masked) record."""
     accounts = load_accounts()
@@ -6148,6 +6699,8 @@ def _validate_account_cookies(account, force_plan=False):
                        "last_error": (detail or "validation failed")[:200]})
     _update_account(account["id"], **fields)
     if validated is True:
+        _propagate_shared_cookie(chosen, exclude_id=account["id"],
+                                 validated=True)
         # The session just proved itself signed in: the one moment plan
         # detection can read anything trustworthy. Best effort only.
         fresh = next((a for a in load_accounts()
@@ -6656,7 +7209,8 @@ CONFIG_PATCH_ALLOWED = (
     "public_base_url", "account_max_concurrency",
     "account_queue_timeout_sec", "ip_allowlist", "cors_origins",
     "update_check_enabled", "update_check_repo", "attachment_max_bytes",
-    "image_timeout_sec", "video_timeout_sec", "video_job_retention_days",
+    "image_timeout_sec", "video_timeout_sec", "video_poll_interval_sec",
+    "video_job_retention_days",
     "generated_media_max_bytes", "plan_detection_enabled",
     "plan_try_unknown", "plan_block_ttl_sec", "auto_fallback",
 )
@@ -7310,8 +7864,12 @@ def _openapi_document():
         "/v1/plan": {"get": op(
             "Connected Google AI plans + effective limits (counts only)",
             "openai")},
+        "/v1/backends": {"get": op(
+            "Generation backends: gemini (default) and flow (designed, "
+            "not connected -- backend=flow is a clear 503)", "media")},
         "/v1/images/generations": {"post": op(
-            "Generate images (Nano Banana 3 default; plan-aware routing, "
+            "Generate images (Nano Banana 3 default; native Images tool, "
+            "one request per image; plan-aware routing, "
             "403 plan_limit, opt-in auto_fallback always reported)",
             "media", body={"$ref": "#/components/schemas/ImageGenerationRequest"})},
         "/v1/images/edits": {"post": op(
@@ -7319,7 +7877,8 @@ def _openapi_document():
             "multipart/form-data with image file parts)",
             "media", body={"$ref": "#/components/schemas/ImageGenerationRequest"})},
         "/v1/videos/generations": {"post": op(
-            "Generate a video job (Gemini Omni 1.2 Flash default; 202, "
+            "Generate a video job (Gemini Omni 1.2 Flash default; native "
+            "Videos tool, submitted once and polled from history; 202, "
             "or wait:true to block until terminal)",
             "media", body={"$ref": "#/components/schemas/VideoGenerationRequest"})},
         "/v1/videos": {"post": op("Alias of /v1/videos/generations", "media",
@@ -7466,6 +8025,9 @@ def _openapi_document():
                     "image": {"type": "string",
                               "description": "Edits only: URL or data URL"},
                     "images": {"type": "array", "items": {"type": "string"}},
+                    "backend": {"type": "string", "enum": ["gemini", "flow"],
+                                "default": "gemini",
+                                "description": "flow is designed, not connected (503 flow_not_connected); see /v1/backends"},
                     "auto_fallback": {"type": "boolean", "default": False,
                                       "description": "Substitute/clamp to the best connected plan; always reported in fallback"},
                     "user": {"type": "string"},
@@ -7487,6 +8049,9 @@ def _openapi_document():
                     "wait": {"type": "boolean", "default": False},
                     "wait_timeout": {"type": "integer",
                                      "description": "Seconds, capped at 1800"},
+                    "backend": {"type": "string", "enum": ["gemini", "flow"],
+                                "default": "gemini",
+                                "description": "flow is designed, not connected (503 flow_not_connected); see /v1/backends"},
                     "auto_fallback": {"type": "boolean", "default": False},
                     "user": {"type": "string"},
                 }, "required": ["prompt"]},
@@ -8319,6 +8884,17 @@ details.fold .fold-body>.sub{margin:12px 0 4px}
           </div>
         </div>
 
+        <div class="card" id="sameBrowserGuide">
+          <div class="section-title" style="margin-bottom:4px">
+            <span class="tile-ic teal"><svg class="ic"><use href="#i-users"/></svg></span>
+            <div><h3>Add another account from the same browser</h3>
+            <p class="sub" style="font-size:12.5px">Six Google accounts in one Brave/Chrome profile is fine — no fresh profiles, no signing out.</p></div>
+          </div>
+          <p class="sub">Google shares one cookie stack across every account signed in to a profile; the <span class="mono">/u/N/</span> index (auth user) is what tells them apart, and the gateway stores each index as its own account with its own plan. <b>1.</b> Open Gemini and switch to the account you want (top-right avatar — the URL becomes <span class="mono">/u/5/</span> etc.), or use a quick link below. <b>2.</b> Click the extension — it shows which account index the tab is. <b>3.</b> Label it and Import. Repeat per account. Re-importing any one of them later refreshes the shared cookies for all of them.</p>
+          <div style="display:flex;flex-wrap:wrap;gap:7px;margin-top:10px"><a class="btn ghost small" href="https://gemini.google.com/u/0/app" target="_blank" rel="noopener">/u/0/</a><a class="btn ghost small" href="https://gemini.google.com/u/1/app" target="_blank" rel="noopener">/u/1/</a><a class="btn ghost small" href="https://gemini.google.com/u/2/app" target="_blank" rel="noopener">/u/2/</a><a class="btn ghost small" href="https://gemini.google.com/u/3/app" target="_blank" rel="noopener">/u/3/</a><a class="btn ghost small" href="https://gemini.google.com/u/4/app" target="_blank" rel="noopener">/u/4/</a><a class="btn ghost small" href="https://gemini.google.com/u/5/app" target="_blank" rel="noopener">/u/5/</a><a class="btn ghost small" href="https://gemini.google.com/u/6/app" target="_blank" rel="noopener">/u/6/</a><a class="btn ghost small" href="https://gemini.google.com/u/7/app" target="_blank" rel="noopener">/u/7/</a><a class="btn ghost small" href="https://gemini.google.com/u/8/app" target="_blank" rel="noopener">/u/8/</a><a class="btn ghost small" href="https://gemini.google.com/u/9/app" target="_blank" rel="noopener">/u/9/</a></div>
+          <p class="sub" style="font-size:12.5px;margin-top:10px">/u/0/ is the default (first) account. An index you are not signed in to just bounces to sign-in — nothing breaks. Same-browser accounts share one Google session, so keep concurrency sensible: the per-account limit still applies to each index, but Google sees one browser.</p>
+        </div>
+
         <div>
           <div class="toolbar" style="margin-bottom:11px">
             <h3>Account pool</h3>
@@ -9061,7 +9637,7 @@ async function loadAccounts(){
       +   '<div style="min-width:0"><div class="account-name">'+esc(a.label || 'Unnamed account')+st.pill
       +     (a.active_requests ? '<span class="badge teal"><span class="dot"></span>'+esc(a.active_requests)+' in flight</span>' : '')+'</div>'
       +   '<div class="account-meta"><span class="mono" title="Masked cookie preview — the full cookie never leaves the server">'+esc(a.cookie_preview || 'cookie file')+'</span>'
-      +     (a.auth_user !== '' && a.auth_user != null ? '<span>auth user '+esc(a.auth_user)+'</span>' : '')
+      +     '<span title="Google account index in its browser profile (/u/N/). Same-browser accounts share cookies; this index routes chat, images, video and uploads.">Auth user '+esc((a.auth_user === '' || a.auth_user == null) ? '0 (default)' : a.auth_user)+'</span>'
       +     '<span>added '+esc(fmtAgo(a.created_at))+'</span></div></div>'
       +   '<div class="account-actions">'
       +     '<button class="btn ghost small" data-act="renew-account" data-id="'+esc(a.id)+'" title="Re-check the cookies, clear any cooldown, and re-detect the Google AI plan">'+icon('refresh','sm')+'Renew · re-detect plan</button>'
@@ -9461,7 +10037,7 @@ function modelExample(m){
   return '$body = ' + body + ' | ConvertTo-Json -Depth 5\n'
     + 'Invoke-RestMethod -Method Post -Uri "' + baseUrl() + KIND_META[kind].path + '" `\n'
     + '  -Headers @{ Authorization = "Bearer YOUR_API_KEY" } -ContentType "application/json" -Body $body'
-    + (kind === 'video' ? '\n# Returns a job — poll GET ' + baseUrl() + '/videos/{id} until status is "succeeded".' : '');
+    + (mode === 'video' ? '\n# Returns a job — poll GET ' + baseUrl() + '/videos/{id} until status is "succeeded".' : '');
 }
 function capPills(m){
   const c = m.capabilities || {}, kind = modelKind(m), pills = [];
@@ -12575,7 +13151,10 @@ function renderMediaOptions(){
     + '</div></div>';
   html += '<p class="opt-note">' + planOptionNote()
     + (caps.notes ? ' <b>' + esc(currentModel().display_name || currentModel().id) + ':</b> ' + esc(caps.notes) : '')
-    + '<br>Generation runs through your signed-in Gemini account — the first run on your own setup is the real test. '
+    + (kind === 'video'
+        ? '<br>Native Videos tool: orientation is exact, but Gemini decides the final clip (about 10s, 1280x720 or 720x1280, with audio) — duration/resolution are asks, not slots. The job polls the saved conversation and never resubmits. '
+        : '<br>Native Images tool: aspect buttons are exact and one image is made per request (n sends that many). Google picks the sub-model behind the tool. ')
+    + 'Generation runs through your signed-in Gemini account — the first run on your own setup is the real test. '
     + 'Media links can expire, so download the keepers.</p>';
   panel.innerHTML = html;
   panel.classList.add('show');

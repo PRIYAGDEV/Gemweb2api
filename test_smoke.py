@@ -1832,9 +1832,11 @@ def main():
         orig_download = gw._download_generated_media
         orig_upload_media = gw.upload_media
 
-        def fake_upstream(prompt, cfg, file_refs=None, timeout=None):
+        def fake_upstream(prompt, cfg, file_refs=None, timeout=None,
+                          media_request=None):
             upstream_calls.append({
                 "prompt": prompt, "refs": file_refs,
+                "media_request": media_request,
                 "account_id": getattr(gw._request_ctx, "account_id", None)})
             return upstream_replies.pop(0) if upstream_replies else \
                 media_raw("I could not make that.")
@@ -2152,10 +2154,12 @@ def main():
                   and body["text"].startswith("Here are your pandas")
                   and "image_generation_content" not in body["text"],
                   (status, body))
-            check("generation prompt names model + options",
-                  "Nano Banana 3" in upstream_calls[-1]["prompt"]
-                  and "16:9" in upstream_calls[-1]["prompt"]
-                  and "exactly 2" in upstream_calls[-1]["prompt"])
+            check("tool-mode prompt is clean; options ride in slots",
+                  upstream_calls[-1]["prompt"] == "red pandas"
+                  and upstream_calls[-1]["media_request"]["kind"] == "image"
+                  and upstream_calls[-1]["media_request"]["aspect_ratio"]
+                      == "16:9"
+                  and upstream_calls[-1]["media_request"]["n"] == 2)
             upstream_replies.append(media_raw("one", extra=IMG1))
             status, body = http(port, "POST", "/v1/images/generations",
                                 {"prompt": "x", "n": 4, "size": "1792x1024"},
@@ -2163,7 +2167,9 @@ def main():
             check("fewer images than n returned honestly with a note",
                   status == 200 and len(body["data"]) == 1
                   and "1 image(s) of the 4" in body.get("note", "")
-                  and "16:9" in upstream_calls[-1]["prompt"], body)
+                  and upstream_calls[-1]["media_request"]["aspect_ratio"]
+                      == "16:9"
+                  and body.get("partial_error"), body)
             gw._download_generated_media = lambda url, max_bytes=None: \
                 (b"\x89PNG\r\n\x1a\nfake", "image/png")
             upstream_replies.append(media_raw("done", extra=IMG1))
@@ -2485,6 +2491,367 @@ def main():
             check("manual add rejects missing core clearly",
                   status == 400
                   and "__Secure-1PSID" in body["error"]["message"], body)
+
+            # 21. Native tool mode, punt fix, video polling, one-browser
+            # multi-account, Flow backend honesty. Fresh pool: default
+            # Free + /u/5/ Pro sharing ONE cookie stack (Ted's Brave).
+            gw.CONFIG["data_dir"] = tempfile.mkdtemp(prefix="gw2a-tool-")
+            gw.CONFIG["plan_detection_enabled"] = False
+            gw.CONFIG["video_poll_interval_sec"] = 0
+            gw._account_active.clear()
+            import urllib.parse as _up
+
+            def _decode_payload(body):
+                return json.loads(json.loads(
+                    dict(_up.parse_qsl(body))["f.req"])[1])
+
+            _img = _decode_payload(gw._build_payload(
+                "a cat", 1, 4, media_request=gw._media_tool_request(
+                    "image", {"aspect_ratio": "16:9", "n": 1})))
+            check("image tool slots exact (49/55/message[9][6]/turn)",
+                  _img[49] == 14 and _img[55] == [[63, 65]]
+                  and _img[0][9][6] == [None, [None, "16:9", 2, 1]]
+                  and _img[17] == [[0]] and _img[0][0] == "a cat", _img[55])
+            check("image aspect option ids 59-63",
+                  all(_decode_payload(gw._build_payload(
+                          "x", 1, 4, media_request=gw._media_tool_request(
+                              "image", {"aspect_ratio": a})))[55]
+                      == [[i, 65]]
+                      for a, i in (("9:16", 59), ("3:4", 60), ("1:1", 61),
+                                   ("4:3", 62), ("16:9", 63))))
+            gw.CONFIG["temporary_chats"] = True
+            try:
+                _vid = _decode_payload(gw._build_payload(
+                    "waves", 1, 4, media_request=gw._media_tool_request(
+                        "video", {"aspect_ratio": "9:16", "duration": 3})))
+                _land = _decode_payload(gw._build_payload(
+                    "waves", 1, 4, media_request=gw._media_tool_request(
+                        "video", {"aspect_ratio": "1:1", "duration": 8})))
+                _chat = _decode_payload(gw._build_payload("hi", 1, 4))
+            finally:
+                gw.CONFIG["temporary_chats"] = False
+            check("video portrait slots + saved despite temporary_chats",
+                  _vid[49] == 11 and _vid[55] == [[17]] and _vid[54] == []
+                  and _vid[0][9][6] == [[None, None, None, 2]]
+                  and _vid[41] == [2] and _vid[45] is None
+                  and _vid[17] == [[0]], _vid[55])
+            check("video 1:1 runs landscape tool (enum 1); chat untouched",
+                  _land[55] == [[16]]
+                  and _land[0][9][6] == [[None, None, None, 1]]
+                  and _chat[49] is None and _chat[55] is None
+                  and _chat[17] == [[4]] and _chat[41] == [1])
+            _edit = _decode_payload(gw._build_payload(
+                "edit it", 1, 4, file_refs=["/ref/1"],
+                media_request=gw._media_tool_request(
+                    "image", {"aspect_ratio": "1:1"})))
+            check("image edit keeps upload refs + tool slots",
+                  _edit[0][3] == [[None, None, "/ref/1"]]
+                  and _edit[49] == 14 and _edit[55] == [[61, 65]])
+            check("transparent wording + clean prompts + placeholder strip",
+                  "real alpha channel" in gw._image_generation_prompt(
+                      "nano-banana-3", gw.MODELS["nano-banana-3"],
+                      {"prompt": "a sticker", "n": 1,
+                       "transparent_background": True})
+                  and "Requirements" not in gw._video_generation_prompt(
+                      "gemini-omni-1.2-flash", {},
+                      {"prompt": "waves", "duration": 3,
+                       "aspect_ratio": "1:1", "resolution": "720p",
+                       "audio": True})
+                  and "Square 1:1" in gw._video_generation_prompt(
+                      "x", {}, {"prompt": "w", "duration": 3,
+                                "aspect_ratio": "1:1", "audio": True})
+                  and gw._clean_text("Done _1132 <StyleElicitation />")
+                  == "Done")
+
+            _shared = cc.build_cookie_string(
+                {"SSID": "s1", "SAPISID": "sharedsecret1",
+                 "__Secure-1PSID": "p1"})
+            _s, _main = http(port, "POST", "/admin/capture-cookies",
+                             {"cookie": _shared, "label": "Main",
+                              "source": "extension", "validate": False},
+                             headers=admin)
+            _s, _five = http(port, "POST", "/admin/capture-cookies",
+                             {"cookie": _shared, "label": "Account 5",
+                              "source": "extension", "validate": False,
+                              "auth_user": "5"}, headers=admin)
+            gw._update_account(_main["account_id"], plan_override="free")
+            gw._update_account(_five["account_id"], plan_override="pro")
+            check("same cookies, two accounts, two plans",
+                  _main["account_id"] != _five["account_id"]
+                  and len(gw.load_accounts()) == 2
+                  and _five["auth_user"] == "5", (_main, _five))
+
+            # Referer + authuser through the real _media_upstream seam
+            _posted = []
+            _orig_post = gw._post_stream
+            class _Resp:
+                def read(self):
+                    return media_raw("ok", extra=IMG1).encode()
+            gw._post_stream = lambda body, timeout, referer_path="/app": (
+                _posted.append((body, referer_path)), _Resp())[1]
+            gw._ctx_set(account=next(a for a in gw.load_accounts()
+                                     if a["id"] == _five["account_id"]))
+            try:
+                orig_media_upstream(
+                    "waves", gw.MODELS["gemini-omni-1.2-flash"],
+                    media_request=gw._media_tool_request(
+                        "video", {"aspect_ratio": "9:16"}))
+                _headers = gw._gemini_headers(referer_path="/videos")
+                check("video Referer /u/5/videos + authuser header + slots",
+                      _posted[-1][1] == "/videos"
+                      and _headers["Referer"].endswith("/u/5/videos")
+                      and _headers["X-Goog-AuthUser"] == "5"
+                      and _decode_payload(_posted[-1][0])[49] == 11,
+                      _headers.get("Referer"))
+                check("stream URL carries /u/5/",
+                      "/u/5/_/BardChatUi/" in gw._stream_url())
+            finally:
+                gw._post_stream = _orig_post
+                gw._ctx_set(account=None)
+
+            # Ted's exact live punt: Pro account, never a block
+            _punt = ("To create videos, [upgrade to a Google AI plan]"
+                     "(https://one.google.com/ai?utm_source=gemini"
+                     "&utm_campaign=gemini_upsell_video_punt).")
+            upstream_replies.append(media_raw(_punt))
+            status, job = http(port, "POST", "/v1/videos/generations",
+                               {"prompt": "waves", "duration": 3,
+                                "aspect_ratio": "9:16",
+                                "resolution": "720p", "wait": True},
+                               headers=admin)
+            _five_now = next(a for a in gw.load_accounts()
+                             if a["id"] == _five["account_id"])
+            check("live punt = upstream_punt, Pro /u/5/ picked, no block",
+                  job["status"] == "failed"
+                  and job["error"]["code"] == "upstream_punt"
+                  and "NOT a verdict" in job["error"]["message"]
+                  and upstream_calls[-1]["account_id"] == _five["account_id"]
+                  and not _five_now.get("capability_blocks"), job)
+            check("old punt blocks heal; real paywall blocks stay",
+                  gw._account_blocks({"capability_blocks": {
+                      "omni_video": {"at": int(time.time()),
+                                     "reason": _punt},
+                      "veo_video": {"at": int(time.time()),
+                                    "reason": "only available with Pro"}}})
+                  .keys() == {"veo_video"})
+
+            # Video polling: submit once, hNvQHb pending -> done
+            def media_raw_conv(text, conv="c_0123456789abcdef"):
+                inner = ["p" * 200, [conv, "r_0123456789abcdef"], None,
+                         None, [["rc_1", [text]]]]
+                return ")]}'\n" + json.dumps(
+                    [["wrb.fr", None, json.dumps(inner)]]) + "\n"
+            check("conversation id structured + regex fallback",
+                  gw._conversation_id_from_raw(media_raw_conv("x"))
+                  == "c_0123456789abcdef"
+                  and gw._conversation_id_from_raw('zz "c_fedcba9876543210"')
+                  == "c_fedcba9876543210"
+                  and gw._conversation_id_from_raw("nothing") is None)
+            _poll_bodies = ["still rendering, no card yet",
+                            'batchexecute junk "'
+                            + VID.replace("=", "\\u003d").replace(
+                                "&", "\\u0026") + '" thumb '
+                            "https://lh3.googleusercontent.com/gg/thumb"]
+            _poll_calls = []
+            _orig_read_conv = gw._read_conversation_raw
+            gw._read_conversation_raw = lambda cid, timeout=30: (
+                _poll_calls.append(cid), _poll_bodies.pop(0))[1]
+            _calls_before = len(upstream_calls)
+            try:
+                upstream_replies.append(media_raw_conv(
+                    "I'm generating your video. Check back soon."))
+                status, job = http(port, "POST", "/v1/videos/generations",
+                                   {"prompt": "waves", "wait": True},
+                                   headers=admin)
+            finally:
+                gw._read_conversation_raw = _orig_read_conv
+            check("video submitted ONCE, polled pending->done, MP4 wins",
+                  job["status"] == "succeeded"
+                  and job["data"] == [{"url": VID}]
+                  and len(upstream_calls) == _calls_before + 1
+                  and _poll_calls == ["c_0123456789abcdef"] * 2, job)
+            gw._read_conversation_raw = lambda cid, timeout=30: "pending"
+            try:
+                _found, _polls, _err = gw._poll_video_conversation(
+                    "c_0123456789abcdef", 0, interval=0)
+            finally:
+                gw._read_conversation_raw = _orig_read_conv
+            check("poll timeout is bounded, no resubmit seam touched",
+                  _found is None and _polls == 1)
+
+            # hNvQHb request shape, auth-user aware (no network)
+            _orig_tokens, _orig_opener = gw._page_tokens, gw._opener
+            _requests = []
+            class _FakeOpener:
+                def __init__(self, body=b"ok", headers=None):
+                    self.body, self.headers = body, headers or {}
+                def open(self, req, timeout=None):
+                    _requests.append(req)
+                    outer = self
+                    class _R:
+                        headers = outer.headers
+                        def read(self, n=-1):
+                            body, outer.body = outer.body, b""
+                            return body
+                        def __enter__(self):
+                            return self
+                        def __exit__(self, *a):
+                            return False
+                    return _R()
+            gw._page_tokens = lambda force=False: {
+                "at": "ATTOKEN", "f_sid": "SID123", "bl": "boq_test_1"}
+            gw._opener = lambda extra_handlers=None: _FakeOpener(b"history")
+            gw._ctx_set(account=next(a for a in gw.load_accounts()
+                                     if a["id"] == _five["account_id"]))
+            try:
+                gw._read_conversation_raw("c_0123456789abcdef")
+                _req = _requests[-1]
+                _form = dict(_up.parse_qsl(_req.data.decode()))
+                _args = json.loads(json.loads(_form["f.req"])[0][0][1])
+                check("hNvQHb /u/5/ batchexecute, captured args, tokens",
+                      "/u/5/_/BardChatUi/data/batchexecute?" in _req.full_url
+                      and "rpcids=hNvQHb" in _req.full_url
+                      and "f.sid=SID123" in _req.full_url
+                      and "bl=boq_test_1" in _req.full_url
+                      and _args == ["c_0123456789abcdef", 10, None, 1,
+                                    [1], [4], None, 1]
+                      and _form["at"] == "ATTOKEN"
+                      and _req.headers.get("X-goog-authuser") == "5"
+                      and _req.headers.get("X-same-domain") == "1",
+                      _req.full_url)
+                # Session-bound video download: cookies + authuser
+                _orig_assert = gw._assert_public_url
+                gw._assert_public_url = lambda url: url
+                gw._opener = lambda extra_handlers=None: _FakeOpener(
+                    b"\x00\x00\x00\x18ftypmp42", {"Content-Type": "video/mp4"})
+                try:
+                    _data, _mime = orig_download(VID)
+                finally:
+                    gw._assert_public_url = _orig_assert
+                check("video download carries session + authuser=5",
+                      "authuser=5" in _requests[-1].full_url
+                      and "SAPISID=sharedsecret1"
+                      in _requests[-1].headers.get("Cookie", "")
+                      and _requests[-1].headers.get("X-goog-authuser")
+                      == "5", _requests[-1].full_url)
+                # Upload legs carry the auth user too
+                _uploads = [_FakeOpener(b"", {"X-Goog-Upload-URL":
+                                              "https://up.example/x"}),
+                            _FakeOpener(b"/ref/9")]
+                gw._opener = lambda extra_handlers=None: _uploads.pop(0)
+                _ref = orig_upload_media(b"\x89PNG\r\n\x1a\nx",
+                                         mime_type="image/png")
+                check("upload start+finalize carry X-Goog-AuthUser 5",
+                      _ref == "/ref/9" and all(
+                          r.headers.get("X-goog-authuser") == "5"
+                          for r in _requests[-2:]))
+            finally:
+                gw._page_tokens, gw._opener = _orig_tokens, _orig_opener
+                gw._ctx_set(account=None)
+
+            # Page tokens cached per account+authuser, not one slot
+            gw._page_tokens_cache.clear()
+            _fetches = []
+            def _token_opener(extra_handlers=None):
+                class _O:
+                    def open(self, req, timeout=None):
+                        _fetches.append(req.full_url)
+                        who = "five" if "/u/5/" in req.full_url else "main"
+                        html = ('{"SNlM0e":"at-%s","FdrFJe":"sid-%s",'
+                                '"cfb2h":"boq_x","qKIAYe":"push",'
+                                '"Ylro7b":"pctx"}' % (who, who)).encode()
+                        class _R:
+                            def read(self):
+                                return html
+                        return _R()
+                return _O()
+            gw._opener = _token_opener
+            try:
+                _seen = []
+                for _acc in (_main, _five, _main):
+                    gw._ctx_set(account=next(
+                        a for a in gw.load_accounts()
+                        if a["id"] == _acc["account_id"]))
+                    _seen.append(gw._page_tokens()["at"])
+                check("page tokens per authuser; cache does not evict",
+                      _seen == ["at-main", "at-five", "at-main"]
+                      and len(_fetches) == 2, (_seen, _fetches))
+            finally:
+                gw._opener = _orig_opener
+                gw._ctx_set(account=None)
+                gw._page_tokens_cache.clear()
+
+            # Sequential n, 1053, Flow honesty
+            for _u in (IMG1, IMG2, IMG1 + "third"):
+                upstream_replies.append(media_raw("one", extra=_u))
+            _calls_before = len(upstream_calls)
+            status, body = http(port, "POST", "/v1/images/generations",
+                                {"prompt": "cats", "n": 3}, headers=admin)
+            check("n=3 is 3 sequential tool requests, 3 images",
+                  status == 200 and len(body["data"]) == 3
+                  and len(upstream_calls) == _calls_before + 3, body)
+            upstream_replies.append("BardErrorInfo [1053]")
+            status, job = http(port, "POST", "/v1/videos/generations",
+                               {"prompt": "x", "wait": True}, headers=admin)
+            check("1053 = clear protocol error + capture helper, no block",
+                  job["error"]["code"] == "upstream_protocol_error"
+                  and "capture_protocol.py" in job["error"]["message"]
+                  and not next(a for a in gw.load_accounts()
+                               if a["id"] == _five["account_id"])
+                      .get("capability_blocks"), job)
+            status, body = http(port, "GET", "/v1/backends", headers=admin)
+            check("/v1/backends: gemini default, flow designed-not-connected",
+                  body["default"] == "gemini"
+                  and body["backends"]["flow"]["connected"] is False
+                  and body["backends"]["flow"]["models"]["veo-3.1"]
+                      == "Veo 3.1 Quality"
+                  and "credits" in body["backends"]["flow"]["notes"], body)
+            status, body = http(port, "GET", "/v1/models/veo-3.1",
+                                headers=admin)
+            check("model backend fields; Veo still gemini-default",
+                  body["backend"] == "gemini"
+                  and body["backends"] == ["gemini", "flow"]
+                  and body["flow_model"] == "Veo 3.1 Quality", body)
+            status, body = http(port, "POST", "/v1/videos/generations",
+                                {"prompt": "x", "model": "veo-3.1",
+                                 "backend": "flow"}, headers=admin)
+            check("backend=flow is a clear 503, never fake media",
+                  status == 503
+                  and body["error"]["code"] == "flow_not_connected"
+                  and "reCAPTCHA" in body["error"]["message"], body)
+            status, body = http(port, "POST", "/v1/images/generations",
+                                {"prompt": "x", "backend": "nope"},
+                                headers=admin)
+            check("unknown backend 400", status == 400, body)
+            upstream_replies.append(media_raw("veo via gemini", extra=VID))
+            status, job = http(port, "POST", "/v1/videos/generations",
+                               {"prompt": "x", "model": "veo-3.1",
+                                "wait": True}, headers=admin)
+            check("Veo id still works on default Gemini backend",
+                  job["status"] == "succeeded", job)
+
+            # Cookie refresh healing across the shared profile
+            _rotated = cc.build_cookie_string(
+                {"SSID": "s2-new", "SAPISID": "sharedsecret1",
+                 "__Secure-1PSID": "p2-new"})
+            status, body = http(port, "POST", "/admin/capture-cookies",
+                                {"cookie": _rotated, "label": "Account 5",
+                                 "source": "extension", "validate": False,
+                                 "auth_user": "5"}, headers=admin)
+            _cookies = {a["id"]: a["cookie"] for a in gw.load_accounts()}
+            check("re-import /u/5/ refreshes shared cookies for main too",
+                  body["refreshed"] is True
+                  and body["shared_accounts_refreshed"] == 1
+                  and "s2-new" in _cookies[_main["account_id"]]
+                  and "s2-new" in _cookies[_five["account_id"]], body)
+            status, dash = http(port, "GET", "/dashboard")
+            check("dashboard same-browser guide + /u/0../u/9/ + Auth user",
+                  "sameBrowserGuide" in dash
+                  and "Add another account from the same browser" in dash
+                  and "gemini.google.com/u/0/app" in dash
+                  and "gemini.google.com/u/9/app" in dash
+                  and "Auth user " in dash)
+            gw.CONFIG["plan_detection_enabled"] = True
         finally:
             gw._media_upstream = orig_media_upstream
             gw._download_generated_media = orig_download

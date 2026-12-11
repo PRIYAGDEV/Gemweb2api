@@ -87,6 +87,10 @@ been removed.
 - `validated` (boolean, optional): `true` if the server verified the
   cookies against Gemini Web; `false`/absent if it stored them
   without a live check.
+- `refreshed` / `shared_accounts_refreshed` / `auth_user`: a repeat
+  import stores the newest cookie set (never a no-op) and propagates
+  it to every stored account with the same session identity — the
+  other `/u/N/` accounts of that browser profile.
 
 Side effect: the account is added to the server's multi-account store
 (same storage/permissions as a manually added account, e.g.
@@ -99,9 +103,11 @@ Importing the same account again must not create unbounded
 duplicates. The server dedupes on the account identity (e.g. the
 `SAPISID` value): a repeat import returns HTTP 200 with the
 existing account in the success shape above (`ok: true`, the
-existing `account_id`), or HTTP 409 (see below). Either way, one
-account per Gemini login, no matter how many times Import is
-clicked.
+existing `account_id`, cookies refreshed and shared-cookie
+siblings healed), or HTTP 409 (see below). Either way, one account
+per session identity + `auth_user` index, no matter how many times
+Import is clicked — several indexes of one profile are several
+accounts, by design.
 
 ## Error responses
 

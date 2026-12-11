@@ -60,6 +60,8 @@ const statusEl = document.getElementById("status");
 const serverInput = document.getElementById("serverUrl");
 const adminKeyInput = document.getElementById("adminKey");
 const labelInput = document.getElementById("labelInput");
+const accountIndexEl = document.getElementById("accountIndex");
+const openGeminiBtn = document.getElementById("openGeminiBtn");
 
 function showStatus(kind, html) {
   statusEl.className = kind;
@@ -154,14 +156,47 @@ async function readGeminiCookies() {
  * browser profile; /u/N/ in the tab URL is what selects among them.
  * Pass that index to the server so it can use /u/N/ + X-Goog-AuthUser
  * upstream. Default account (no /u/, or /u/0/) sends nothing. */
-async function currentAuthUser() {
+async function currentTabAccount() {
   try {
     const tabs = await ext.tabs.query({ active: true, currentWindow: true });
     const url = (tabs && tabs[0] && tabs[0].url) || "";
-    const m = url.match(/^https:\/\/gemini\.google\.com\/u\/(\d+)\//);
-    if (m && Number(m[1]) > 0) return m[1];
-  } catch (e) { /* no tab access: default account */ }
-  return "";
+    const m = url.match(/^https:\/\/gemini\.google\.com\/(?:u\/(\d+)\/)?/);
+    if (m) return { isGemini: true, index: m[1] ? Number(m[1]) : 0 };
+  } catch (e) { /* no tab access */ }
+  return { isGemini: false, index: 0 };
+}
+
+async function currentAuthUser() {
+  const tab = await currentTabAccount();
+  return tab.isGemini && tab.index > 0 ? String(tab.index) : "";
+}
+
+/* Show WHICH account Import will record, before the click. Only the
+ * index from the tab URL is used: reading names/emails would need a
+ * content script or Google's undocumented ListAccounts format, and
+ * the index is the part the gateway actually routes on. The avatar
+ * in the Gemini tab shows the human name. */
+async function showCurrentAccount() {
+  if (!accountIndexEl) return;
+  const tab = await currentTabAccount();
+  accountIndexEl.textContent = !tab.isGemini
+    ? "This tab is not Gemini — open Gemini, pick the account, then Import."
+    : tab.index === 0
+      ? "This tab: Default account (auth user 0)"
+      : "This tab: Account " + tab.index + " (auth user " + tab.index +
+        ", /u/" + tab.index + "/)";
+  if (labelInput && !labelInput.value && tab.isGemini) {
+    labelInput.placeholder = tab.index === 0
+      ? "e.g. Main account (default)"
+      : "e.g. Account " + tab.index;
+  }
+}
+showCurrentAccount();
+
+if (openGeminiBtn) {
+  openGeminiBtn.addEventListener("click", () => {
+    ext.tabs.create({ url: "https://gemini.google.com/app" });
+  });
 }
 
 connectBtn.addEventListener("click", async () => {
@@ -307,18 +342,23 @@ connectBtn.addEventListener("click", async () => {
       || account.cookie_preview || "";
     showStatus(
       "ok",
-      (data && data.already_exists ? "Already connected (nothing duplicated): <strong>" : "Account connected: <strong>") + esc(savedLabel) + "</strong>" +
+      (data && data.already_exists ? "Already connected — cookies refreshed: <strong>" : "Account connected: <strong>") + esc(savedLabel) + "</strong>" +
         (masked ? "<br><code>" + esc(masked) + "</code>" : "") +
         (modernSession
           ? "<br>Modern Google session detected (no old SID/HSID/APISID " +
             "cookies — that is normal now)."
           : "") +
         (authUser
-          ? "<br>Google account /u/" + esc(authUser) + "/ recorded. " +
-            "Cookies are shared across accounts in this browser " +
-            "profile, so if Gemini ever answers as the wrong account, " +
-            "use a separate browser profile for this one."
+          ? "<br>Google account /u/" + esc(authUser) + "/ recorded as " +
+            "its own gateway account — same browser, no new profile."
+          : "<br>Default account (auth user 0) recorded.") +
+        (data && data.shared_accounts_refreshed
+          ? "<br>Shared cookies also refreshed for " +
+            esc(data.shared_accounts_refreshed) +
+            " other account(s) from this browser."
           : "") +
+        "<br>To add another account: switch account in Gemini " +
+        "(top-right avatar), then Import again." +
         "<br>It's now available in the server's account list."
     );
     openDashBtn.style.display = "block";

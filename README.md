@@ -220,8 +220,11 @@ the small Manifest V3 extension in `extension/` can.
 It posts the Gemini session cookies your browser actually has to
 `POST /admin/capture-cookies` — only `__Secure-1PSID` and `SAPISID` are
 required, because modern Google sessions (seen live in Brave) often have no
-`SID`/`HSID`/`APISID` at all. The server validates the proven minimal set first (core + `SSID`/legacy when present); first-party extras (`__Secure-1PSIDTS/CC`, `__Secure-1PAPISID`, `SIDCC`) are only a fallback, and host-only `__Host-*` / third-party `__Secure-3P*` cookies are never sent to Gemini — replaying that whole stack got HTTP 302 live for a session that worked minimal. If the tab is `gemini.google.com/u/N/`, the extension also records that account index (`auth_user`); cookies are shared across accounts in one browser profile, so a separate profile is the reliable isolation if Gemini ever answers as the wrong account. The server validates them, de-duplicates by account (re-importing says "already
-connected", nothing is duplicated), and only ever shows a masked preview.
+`SID`/`HSID`/`APISID` at all. The server validates the proven minimal set first (core + `SSID`/legacy when present); first-party extras (`__Secure-1PSIDTS/CC`, `__Secure-1PAPISID`, `SIDCC`) are only a fallback, and host-only `__Host-*` / third-party `__Secure-3P*` cookies are never sent to Gemini — replaying that whole stack got HTTP 302 live for a session that worked minimal. The popup shows **which account the current tab is** (Default account, or
+Account N for `gemini.google.com/u/N/`) before you click, and records that
+index (`auth_user`). The server validates the cookies, de-duplicates by
+session + index (re-importing refreshes the cookies instead of duplicating),
+and only ever shows a masked preview.
 The dashboard download adapts the zipped manifest's loopback
 `host_permissions` to the port the server is actually using. If you load
 `extension/` directly from a clone instead, its checked-in manifest covers
@@ -274,6 +277,54 @@ Cookies live in `data/accounts.json` (0600 where supported), are never logged
 or returned by any API, and are shown only masked. **Never commit
 `config.json`, `data/`, or cookie files** — `.gitignore` covers them, and the
 release builder refuses to ship them.
+
+### Multi-account from one browser (no fresh profiles)
+
+Six Google accounts signed in to **one** Brave/Chrome profile is a supported
+setup, not a problem. Google shares one cookie stack across the whole
+profile; the `/u/N/` index in the URL (the *auth user*: 0 = default/first
+account, then 1, 2, 3… in sign-in order) is what tells the accounts apart.
+The gateway stores each index as its own account, with its own detected plan,
+cooldown and usage, and carries the index everywhere upstream: chat,
+images, video, uploads, page tokens, plan detection, keepalive, video
+polling and session-bound downloads.
+
+Per account, once:
+
+1. Open [gemini.google.com](https://gemini.google.com) and switch to the
+   account you want (top-right avatar). The URL becomes `/u/5/` etc. The
+   dashboard's **Accounts → Add another account from the same browser** card
+   also has `/u/0/` … `/u/9/` quick links; an index you are not signed in to
+   just bounces to sign-in, nothing breaks.
+2. Click the extension. It says "This tab: Account 5 (auth user 5)" — check
+   that matches the avatar, label it something human ("Main — Pro",
+   "Account 5"), and **Import**.
+3. Switch account in Gemini, repeat. That is the whole flow: no new
+   profiles, no signing out, no cookie copying.
+
+Then set any plan the detector could not prove (Accounts → Plan). Routing
+does the rest: a plain image can run on a free index while video goes to the
+Pro index, automatically.
+
+Honest details:
+
+- **Shared cookies heal together.** Re-importing *any* account from that
+  profile (or a validated keepalive) stores the newest cookie set on every
+  stored account with the same session identity, and the import reply says
+  how many were refreshed. The one exception: if Google rotates `SAPISID`
+  itself, the identity no longer matches, so each account needs one fresh
+  import — thirty seconds of avatar-switching.
+- **One browser is still one browser.** Per-account concurrency limits apply
+  per index, but Google sees a single session; don't point four parallel
+  video jobs at four indexes of one profile and expect Google not to notice.
+  `account_max_concurrency` is the knob.
+- The extension shows the index, not names/emails: reading those would need
+  a content script on Gemini or Google's undocumented `ListAccounts`
+  format, and the index is the part routing actually uses. The avatar in
+  the tab is the human name; your label records it.
+- If Gemini ever answers as the wrong account, check the card's **Auth
+  user** against the tab URL first — indexes can shift if you sign an
+  account out of the profile and back in.
 
 ## Models and base URLs
 
@@ -497,9 +548,15 @@ py gemweb2api_cli.py image "make it sunset, keep the people" --edit photo.png --
 `POST /v1/images/edits` is the same plus inputs: JSON `image` / `images`
 (public URLs or data URLs), or `multipart/form-data` with `image` file parts.
 
-Honest mechanics: one upstream call per request, never silent retries that
-spend more of your quota — if Gemini returns fewer images than `n`, you get
-what actually came back plus a `note`. A text-only reply, refusal, quota hit
+Honest mechanics: this is Gemini's **native Images tool**, not a chat prompt
+asking nicely. The request carries the tool mode and the page's own aspect
+buttons (see "How generation works" below), your prompt goes up mostly
+clean, and transparency/resolution/style travel as one concise line each.
+The tool makes **one image per request** (its count option still returns
+one), so `n` is up to `n` sequential requests — exactly what you asked to
+spend, never a silent retry of a failed one. The first failure or repeat
+stops the run; images already made come back with a `note` and
+`partial_error` instead of being thrown away. A text-only reply, refusal, quota hit
 or paywall is a clear error naming the likely cause, never fake media.
 `b64_json` downloads only from allowlisted Google media hosts (HTTPS, SSRF
 guard, 25 MB cap); generated URLs can be session-bound or short-lived, so if
@@ -538,17 +595,131 @@ in `data/video_jobs.json` — no cookies, keys or input bytes — for
 `video_job_retention_days` (7). Any valid API key on this local gateway can
 read a job. A job interrupted by a server restart is marked failed with a
 clear message and never silently re-run, because Google may already have
-spent the generation. If Gemini accepts a clip but finishes it asynchronously
-in the web conversation with no URL in the response, the job fails as
-`upstream_pending` and tells you to look in gemini.google.com — the gateway
-does not guess at undocumented polling slots or invent URLs.
+spent the generation. Gemini answers the Videos tool quickly with text and
+renders in the background (about 1–2 minutes), so the gateway **polls the
+saved conversation** (`hNvQHb`, every `video_poll_interval_sec`, 10s) until
+the finished card appears — reads only, the prompt is never resubmitted, so
+one job spends at most one video. Video conversations are always saved,
+even with `temporary_chats` on, because the result is read back from
+history. If no clip appears within `video_timeout_sec`, the job fails as
+`upstream_pending` **with a link to that conversation** — check there before
+submitting again.
 
-> One honest note for both: generation runs inside the Gemini Web chat
-> session, so Google decides the exact sub-model behind the surface —
-> `nano-banana-2.1` is a request, not an API pin — and live generation is
-> verified by your real signed-in account, not by this repo's mocked tests.
-> The request shapes, extraction, plan routing and errors are all tested;
-> the first real image is yours to smoke-test.
+> One honest note for both: Google decides the exact sub-model behind the
+> tool — `nano-banana-2.1` selects this gateway's options, limits and
+> routing, not an upstream pin — and live generation is verified by your
+> real signed-in account, not by this repo's mocked tests. The slots,
+> polling, extraction, plan routing and errors are all tested; the first
+> real image is yours to smoke-test.
+
+### How generation works (and its real limits)
+
+This section exists because the first version got it wrong in an instructive
+way: generation was sent as a plain **chat** prompt, so a confirmed Google
+AI Pro account asking for a video got Gemini's generic upsell — "To create
+videos, upgrade to a Google AI plan" (the `gemini_upsell_video_punt` link).
+That message means *the tool was not invoked*, not that the plan is missing.
+Now:
+
+| | Images | Videos |
+|---|---|---|
+| Tool mode | `inner[49] = 14` (`FEATURE_MODE_IMAGE_GENERATION`) | `inner[49] = 11` |
+| Composer options | `inner[55] = [[aspect_id, 65]]` — 9:16/3:4/1:1/4:3/16:9 = 59/60/61/62/63, 65 = Image format | `inner[55] = [[16]]` landscape / `[[17]]` portrait, `inner[54] = []` |
+| Message media | `inner[0][9][6] = [null, [null, "16:9", 2, 1]]` | `inner[0][9][6] = [[null,null,null,1\|2]]` (1 landscape, 2 portrait) |
+| Page | Referer `/image` | Referer `/videos`, conversation always saved |
+| Result | In the response | Polled from history (`hNvQHb`) until the download card appears |
+
+`inner[17]` is sent as `[[0]]`: multiple captures show it is the conversation
+**turn index** (first turn `[[0]]`, follow-up `[[1]]`), which also explains
+an older capture diff that read it as an image/video selector. Chat keeps
+its existing values untouched. If Gemini ever answers `BardErrorInfo [1053]`
+— the error one July 2026 capture tied to tool-slot drift — you get a clear
+`upstream_protocol_error` pointing at the capture helper below, no blind
+retry, no mark against the account.
+
+Limits, plainly:
+
+- **Sub-model:** `/image` shows a chat-model picker (Auto/Hydrogen/Neon);
+  there is no direct Nano Banana Pro / Imagen switch in Gemini Web, and the
+  Videos tool has no Omni/Veo picker. Model ids here select options, plan
+  limits and routing. Real pickers live in Google Flow (below).
+- **Video shape:** orientation is exact (Landscape/Portrait are the only
+  buttons; `1:1` runs landscape with a square-framing ask in the prompt).
+  Duration, resolution and audio have no evidenced web slots, so they travel
+  as words and **Gemini decides the final clip** — about 10 seconds,
+  1280×720 or 720×1280, with audio, per the recent public doc. Asking for
+  3s/720p is honoured as an ask, not a guarantee.
+- **Images:** aspect is exact; resolution/style/quality are prompt asks (the
+  web tool returns its own tier, 2K-class in the December capture);
+  transparency is evidenced prompt wording for a real alpha PNG, still
+  worth eyeballing. GIF format is never sent — it was broken upstream.
+- **The punt is never a plan verdict.** An upsell-punt reply is
+  `upstream_punt`, is never learned as a capability block, and blocks
+  learned from punts by older builds heal automatically.
+- Unofficial protocol, your own session, Google can move the slots any
+  week. Which is what this is for:
+
+### If generation breaks: capture the slots, safely
+
+`tools/capture_protocol.py` turns a browser capture into **slot facts only**
+— numbers, enums, aspect strings. Prompt (length + short hash), cookies,
+tokens (`at`/`SNlM0e`/…), UUIDs, conversation ids, emails, URLs and file
+refs are redacted by default-deny; HAR headers/cookies are never read into
+the output. Read the output once before sharing it anyway.
+
+In Brave/Chrome, two minutes:
+
+1. Open [gemini.google.com/image](https://gemini.google.com/image) (or
+   `/videos`), press **F12 → Network**, tick *Preserve log*.
+2. Make one image/video by hand — the one that works in the browser.
+3. Click the **StreamGenerate** request. Either right-click the Network
+   list → **Save all as HAR**, or open **Payload**, copy the `f.req` value
+   into a text file.
+4. Run it (or drag the file onto `capture-protocol.bat`):
+
+```powershell
+py tools\capture_protocol.py capture.har --out redacted.json
+py tools\capture_protocol.py payload.txt
+```
+
+The `summary` shows slots 17/41/49/54/55/79 and `message[9][6]` — compare
+with the table above, or paste the redacted JSON into an issue. Never share
+the raw HAR: it contains your cookies.
+
+### Google Flow: designed, not connected
+
+Yes, the real model pickers are in [Flow](https://flow.google.com): Veo 3.1
+Lite/Fast/Quality, Omni 1.2 Flash, Nano Banana 3/Pro/2.1/2 Lite, Imagen 4,
+plus ingredients, extend and upscale. And no, this gateway does not fake it:
+Flow generation is protected by **reCAPTCHA Enterprise and refuses requests
+that do not come from its own UI** (the consistent finding of every public
+Flow project checked 2026-12-11 — they all drive a real logged-in browser;
+the reverse-engineered `aisandbox-pa` REST paths are experimental and still
+sit behind that check). Bypassing it, or replaying Flow API calls with your
+cookies, is off the table.
+
+What is implemented now: `backend` on generation requests and in
+`/v1/models` (`backend`, `backends`, `flow_model`), `GET /v1/backends`, and
+a clear `503 flow_not_connected` if you ask for `"backend": "flow"` — never
+a silent substitution. Veo ids stay on the default Gemini backend, where
+Gemini's own Videos tool may serve them.
+
+The designed backend, for a later batch: **extension-driven**, because it
+needs no new dependency and no debug-port Chrome. A content script on
+`flow.google.com` (new, explicit host permission) picks up a job from your
+local gateway, fills the real Flow UI in your own logged-in tab — model,
+aspect, ingredients — shows you the **credit quote first** (Flow video
+spends monthly credits: Pro is about 1,000/month; Nano Banana 3 reportedly
+spends none), and only submits on your confirm, or within a credit budget
+you set. It then watches the result card and hands the media URL back to the
+same `/v1/images` / `/v1/videos` job. Submissions are never auto-retried;
+a stuck UI fails the job with the tab left open for you. CDP/Playwright was
+the alternative and loses: Python stdlib has no websocket client, and a
+separate automation browser is another profile to keep signed in — the
+opposite of the one-browser setup above. Honest cost: UI automation breaks
+when Flow redesigns, so it ships as an optional backend with the capture
+helper's mindset, not as the default. Until then, Flow work is fastest by
+hand at flow.google.com, and this gateway says so instead of pretending.
 
 ## Google AI plans: automatic detection, honest limits
 
@@ -859,7 +1030,8 @@ keys (dashboard Config / `PATCH /admin/config`, in-memory only) are marked †.
 | `update_check_enabled` † / `update_check_repo` † | `false` / `PRIYAGDEV/Gemweb2api` | Opt-in release check |
 | `request_log_retention_days` † / `log_requests` † | `14` / `true` | Log retention, stderr logging |
 | `diagnostics_timeout_sec` | `5` | Doctor network probe |
-| `image_timeout_sec` † / `video_timeout_sec` † | `300` / `900` | One upstream generation call each |
+| `image_timeout_sec` † / `video_timeout_sec` † | `300` / `900` | Per image request / whole video job (submit + polling) |
+| `video_poll_interval_sec` † | `10` | History polls while a clip renders; reads only, never a resubmit |
 | `video_job_retention_days` † / `generated_media_max_bytes` † | `7` / `26214400` | Finished job records; 25 MB `b64_json` download cap |
 | `plan_detection_enabled` † / `plan_try_unknown` † | `true` / `true` | Best-effort plan detection; undetected accounts may attempt gated models |
 | `plan_block_ttl_sec` † / `auto_fallback` † | `604800` / `false` | Learned paywall blocks expire after 7 days; fallback substitution is opt-in |
@@ -881,6 +1053,7 @@ without a key (their API calls still need one).
 | POST | `/v1/images/generations`, `/v1/images/edits` | Nano Banana / Imagen generation and edits (JSON or multipart) |
 | POST / GET | `/v1/videos/generations`, `/v1/videos`, `/v1/videos/{id}` | Omni/Veo video jobs |
 | GET | `/v1/plan` | Connected Google AI plans + effective limits |
+| GET | `/v1/backends` | `gemini` (default, working) and `flow` (designed, not connected) |
 | GET / POST | `/v1beta/models`, `/v1beta/models/{model}:generateContent`, `:streamGenerateContent` | Google-native |
 | GET | `/admin/status`, `/admin/stats`, `/admin/requests`, `/admin/diagnostics`, `/admin/metrics`, `/admin/audit`, `/admin/update-check` | Ops |
 | CRUD | `/admin/accounts[/{id}]`, `/admin/accounts/import`, `/{id}/renew`, `/{id}/reset`, `/{id}/plan`, `/admin/capture-cookies`, `/admin/extension.zip` | Accounts + manual plan override |
@@ -913,8 +1086,8 @@ the live test and check `docker compose ps` shows `(healthy)`.
 ## Tests, CI, releases
 
 ```powershell
-py test_smoke.py                 # server: 279 checks, offline fakes, no credentials
-py test_tools.py                 # CLI/MCP/examples/scripts/skills: 60 tests
+py test_smoke.py                 # server: 408 checks, offline fakes, no credentials
+py test_tools.py                 # CLI/MCP/examples/scripts/skills/capture: 69 tests
 py test_release.py               # release builder + workflows: 46 tests
 py tools\ci_checks.py            # compile all .py, parse JSON, node --check JS
 py tools\build_release.py --list-only
@@ -976,7 +1149,10 @@ a deterministic `Gemweb2api-<version>.zip` under one top folder, plus a
 | "Some Gemini cookies are missing: SID, HSID, APISID" | An old extension/server. Modern Google sessions often have no SID/HSID/APISID; current builds need only `__Secure-1PSID` + `SAPISID`. Update, re-download the extension from the dashboard, and Import again |
 | 403 `plan_limit` / `capability_blocked` | The connected plan cannot do that model/options, or Gemini paywalled it recently. The message names the limit; connect the right plan, lower options, send `auto_fallback: true`, Renew to clear a learned block, or set the plan manually if detection missed it |
 | Plan shows Unknown | Normal when the page carries no structured marker. Unknown still attempts everything; set Dashboard → Accounts → Plan if you know it |
-| Video job `upstream_pending` | Gemini accepted the clip and is finishing it in the web conversation. Open gemini.google.com with that account |
+| Video job `upstream_pending` | No finished clip within the polling budget. The error links the saved conversation — check there with that account before resubmitting (a new submit spends another video) |
+| `upstream_punt` / "upgrade to a Google AI plan" on a Pro account | Gemini's generic upsell: the tool mode was not invoked or the slots drifted. Not your plan, nothing learned against the account. Update, check the same account works at gemini.google.com/image or /videos, then see "If generation breaks" |
+| `upstream_protocol_error` (1053) | Tool-slot drift. Capture one working browser request with `capture-protocol.bat` and compare slots 49/55 |
+| Wrong account answers | Check the card's Auth user against the Gemini tab URL (`/u/N/`); indexes can shift after signing an account out and back in. Re-import that tab |
 | Attachment ignored | Check the server log (upload failures continue without the file), the size/body caps, and the honest PDF/audio/video status above. Text/code inlining always works |
 | Skills don't trigger in chat | Skills inject only when the request already passes `tools`. Or call `POST /v1/skills/{name}` directly |
 | Config change vanished after restart | Dashboard/PATCH config and skill toggles are in-memory. Edit `config.json` for permanent |
@@ -1000,13 +1176,14 @@ a deterministic `Gemweb2api-<version>.zip` under one top folder, plus a
 - **PDF/audio/video understanding is not live-verified** (mocked boundaries
   only, no fallback extraction). Image upload may require an account.
   Upload failures degrade to "answer without the file" plus a log line.
-- **Image/video generation is best-effort web protocol.** No speculative
-  payload flags, no fabricated media: a named-model generation prompt through
-  your session, media extracted from the full response, clear errors for
-  paywall/quota/refusal/pending. Google picks the exact sub-model, Veo may
-  not be reachable through web cookies, generated URLs can be session-bound,
-  and plan detection reads undocumented markers conservatively (unknown +
-  manual override are first-class). Mocked tests cover the boundaries; your
+- **Image/video generation is best-effort web protocol.** Native tool-mode
+  slots from public captures (credited below), no fabricated media, clear
+  errors for punt/paywall/quota/refusal/pending/1053, and a redacted capture
+  helper for when Google moves the slots. Google picks the exact sub-model
+  and the final video shape, Veo may not be reachable through web cookies,
+  Flow is designed-not-connected, generated URLs can be session-bound, and
+  plan detection reads undocumented markers conservatively (unknown + manual
+  override are first-class). Mocked tests cover the boundaries; your
   signed-in account is the live test.
 - **No live browser test** of the extension click-through, dashboard, chat
   or PWA install — HTTP/HTML/JS checks and unit tests only. Windows paths,
@@ -1028,7 +1205,7 @@ gemweb2api_cli.py            terminal CLI        mcp_server.py   MCP server
 setup/run/doctor/chat/update/open-*/install-startup/… .bat, run.sh
 extension/                   cookie-import browser extension
 skills/                      SKILL.md skills     examples/       clients + Postman
-tools/                       ci_checks.py, build_release.py
+tools/                       ci_checks.py, build_release.py, capture_protocol.py
 test_smoke.py  test_tools.py  test_release.py
 Dockerfile  docker-compose.yml  .github/workflows/  config.example.json
 ```
@@ -1037,3 +1214,27 @@ More detail lives where it belongs: [examples/README.md](examples/README.md),
 [extension/README.md](extension/README.md), `/docs` on your running server,
 and the docstrings — `py gemweb2api_cli.py --help`,
 `py -m gemini_web2api_extended doctor --help`, `py tools\build_release.py --help`.
+
+## Protocol credits
+
+Clean-room, facts only — no code copied from any of these:
+
+- Image tool slots: [mmmahne/nano-banana3-skill](https://github.com/mmmahne/nano-banana3-skill),
+  `references/web-protocol.md` (web build `boq_gemini-web-uiserver_20261208.07_p0`,
+  live-checked 2026-12-09). That repo carries no licence file, so only the
+  documented slot facts are used, reimplemented here.
+- Video tool + polling shape:
+  [gemini-web-to-api `docs/video-generation.md`](https://gitea.agentc.asia/hoangphuctran93/gemini-web-to-api/src/branch/main/docs/video-generation.md)
+  (recent), cross-checked against the July 2026 capture devlogs in
+  [FarisHijazi/gemini-web-api](https://github.com/farishijazi/gemini-web-api)
+  — including where they conflict, and why the newer evidence wins (see the
+  code comment above `_apply_media_tool_mode`).
+- `hNvQHb` batchexecute transport and captured args:
+  [AndrewDongminYoo/user-scripts](https://github.com/andrewdongminyoo/user-scripts)
+  blueprint (2026-07-12); turn-index reading of `inner[17]`:
+  [HanaokaYuzu/Gemini-API issue 254](https://github.com/hanaokayuzu/gemini-api/issues/254)
+  and [zexadev/gemini-web2api-go](https://github.com/zexadev/gemini-web2api-go).
+- Flow reality check (reCAPTCHA Enterprise, UI-only generation): the public
+  Flow projects checked 2026-12-11, including peacebaba/gflow-cli and
+  RohaanA/google-flow-mcp. Their finding is why the Flow backend here is a
+  design, not a cookie replay.

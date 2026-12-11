@@ -68,7 +68,7 @@ the popup says so.
 - The popup reads the Gemini session cookies your browser actually has
   via the browser. Only `__Secure-1PSID` and `SAPISID` are required —
   modern Google sessions (seen live in Brave) often have no
-  `SID`/`HSID`/`APISID` at all. The server validates the proven minimal set first (core + `SSID`/legacy when present); first-party extras (`__Secure-1PSIDTS/CC`, `__Secure-1PAPISID`, `SIDCC`) are only a fallback, and host-only `__Host-*` / third-party `__Secure-3P*` cookies are never sent to Gemini — replaying that whole stack got HTTP 302 live for a session that worked minimal. If the tab is `gemini.google.com/u/N/`, the extension also records that account index (`auth_user`); cookies are shared across accounts in one browser profile, so a separate profile is the reliable isolation if Gemini ever answers as the wrong account. `NID` and other
+  `SID`/`HSID`/`APISID` at all. The server validates the proven minimal set first (core + `SSID`/legacy when present); first-party extras (`__Secure-1PSIDTS/CC`, `__Secure-1PAPISID`, `SIDCC`) are only a fallback, and host-only `__Host-*` / third-party `__Secure-3P*` cookies are never sent to Gemini — replaying that whole stack got HTTP 302 live for a session that worked minimal. The popup shows which account the current tab is (Default account, or Account N for `gemini.google.com/u/N/`) and records that index (`auth_user`). Cookies are shared across accounts in one browser profile and the index is what tells them apart, so several accounts in one profile need no fresh profiles: switch account in Gemini (top-right avatar), then Import again, once per account. Re-importing any of them refreshes the shared cookies for all of them. `NID` and other
   preference/ad cookies are never read. The admin key and gateway address are checked before
   cookies, and the server's live signed-in check is the judge. It reads
   them via the browser
@@ -96,7 +96,8 @@ the popup says so.
 | "Some cookies are missing" | Sign out and back in at gemini.google.com, then retry. |
 | "The server rejected the admin key" (401/403) | Use the admin key printed in the server window at startup — dashboard client API keys do not unlock `/admin/*`. 403 can also be the server's `ip_allowlist`. |
 | "The server refused the cookies" | The cookies may be expired — sign in again at gemini.google.com and retry. If it persists, the server may need updating (see `CONTRACT.md`). |
-| "Already connected (nothing duplicated)" | Success, not an error — the server recognised the account and kept the existing entry. (The popup also understands a 409 from older servers.) |
+| "Already connected — cookies refreshed" | Success, not an error — the server recognised the account, stored the newest cookies, and healed the other accounts from this browser. (The popup also understands a 409 from older servers.) |
+| Wrong account imported | The popup header shows the tab's account index before you click; the avatar in the Gemini tab shows who that is. Switch account, check the `/u/N/` URL, Import again. |
 | CORS / origin error in the browser console | The server must answer the `OPTIONS` preflight and send `Access-Control-Allow-Origin` on the `POST` response for `chrome-extension://` / `moz-extension://` origins (see `CONTRACT.md`). `curl` will not show this — it only appears in a real browser. |
 
 ## Limits
