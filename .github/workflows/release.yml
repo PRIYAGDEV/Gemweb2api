@@ -1,0 +1,135 @@
+# Release for Gemweb2api.
+#
+#   * Push a tag like v2.0.0  -> tests, clean zip + SHA-256, and a
+#     GitHub release with generated notes and both files attached.
+#   * Run it manually (Actions -> Release -> Run workflow) -> the
+#     same tests and zip as a downloadable workflow artifact, but no
+#     GitHub release is created. Use this to dry-run a release.
+#
+# The zip is built by tools/build_release.py, the same stdlib script
+# used locally (python tools\build_release.py on Windows): allowlist
+# only, never config.json / data/ / cookies / keys / caches / logs,
+# and it aborts if an obvious real secret is found in a shipped file.
+# Extension icons are included when they are in the repo and are not
+# required (the text-only snapshot push may not carry the PNGs).
+#
+# Permissions are split: the build job is read-only; only the publish
+# job (tags only) may write, and only repository contents.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version for the zip, e.g. 2.0.0 (blank = __version__ in the server)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: utf-8
+  PYTHONDONTWRITEBYTECODE: "1"
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  build:
+    name: Test and build zip
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # Tag v2.0.0 -> 2.0.0; manual run -> the input, else __version__.
+      # build_release.py validates the string before it touches a path.
+      - name: Resolve version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            RAW="${{ github.ref_name }}"
+          elif [ -n "$INPUT_VERSION" ]; then
+            RAW="$INPUT_VERSION"
+          else
+            RAW="$(python tools/build_release.py --print-version)"
+          fi
+          VERSION="$(python tools/build_release.py --print-version --version "$RAW")"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Building Gemweb2api $VERSION"
+
+      # One platform/version here on purpose: the CI workflow already
+      # covers Windows/Linux/macOS x Python 3.10-3.13 on every push.
+      - name: Static checks
+        run: python tools/ci_checks.py
+
+      - name: Smoke tests (offline, fakes only)
+        run: python test_smoke.py
+
+      - name: Tool and release tests (if present)
+        run: python tools/ci_checks.py --optional-tests
+
+      - name: Build clean release zip
+        run: python tools/build_release.py --version "${{ steps.version.outputs.version }}" --output dist
+
+      - name: Show zip contents
+        run: python -m zipfile -l "dist/Gemweb2api-${{ steps.version.outputs.version }}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Gemweb2api-${{ steps.version.outputs.version }}
+          path: |
+            dist/Gemweb2api-${{ steps.version.outputs.version }}.zip
+            dist/Gemweb2api-${{ steps.version.outputs.version }}.zip.sha256
+          if-no-files-found: error
+          retention-days: 90
+
+  publish:
+    name: Publish GitHub release
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Gemweb2api-${{ needs.build.outputs.version }}
+          path: dist
+
+      # Official gh CLI (preinstalled on runners) -- no third-party
+      # release action. Re-running a tag updates the files in place
+      # instead of failing because the release already exists.
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          ls -l dist
+          if gh release view "$TAG" --repo "${{ github.repository }}" > /dev/null 2>&1; then
+            gh release upload "$TAG" \
+              "dist/Gemweb2api-$VERSION.zip" \
+              "dist/Gemweb2api-$VERSION.zip.sha256" \
+              --repo "${{ github.repository }}" --clobber
+          else
+            gh release create "$TAG" \
+              "dist/Gemweb2api-$VERSION.zip" \
+              "dist/Gemweb2api-$VERSION.zip.sha256" \
+              --repo "${{ github.repository }}" \
+              --title "Gemweb2api $VERSION" \
+              --generate-notes
+          fi
