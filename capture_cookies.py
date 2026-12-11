@@ -8,9 +8,12 @@ Only TWO cookies are required: ``__Secure-1PSID`` and ``SAPISID``.
 Modern Google sessions (seen live in Brave, Dec 2026) often have no
 SID/HSID/APISID at all — the old six-cookie checklist rejected a
 perfectly signed-in Pro account. Legacy cookies are included when
-present, modern session cookies (__Secure-1PSIDTS, __Secure-1PSIDCC,
-__Secure-3PSID, SIDCC, ...) are collected too, and the live signed-in
-check against gemini.google.com is the judge, not a checklist.
+present. First-party extras (__Secure-1PSIDTS/CC, __Secure-1PAPISID,
+SIDCC) are only a validation FALLBACK: seen live 2026-12-11, sending
+the whole modern stack made Gemini return HTTP 302 for a session that
+worked with SSID + SAPISID + __Secure-1PSID alone. Host-only
+__Host-* login cookies and third-party __Secure-3P* cookies are never
+sent to gemini.google.com. The live signed-in check is the judge.
 
 How it works
 ------------
@@ -20,8 +23,8 @@ How it works
 2. Copies each profile's locked ``Cookies`` SQLite database to a temp
    file first — the live file is never opened, so the browser can stay
    running — and reads the known Gemini session cookies for
-   ``.google.com`` / ``google.com`` / ``gemini.google.com`` (plus the
-   host-only ``__Host-`` login cookies on ``accounts.google.com``).
+   ``.google.com`` / ``google.com`` / ``gemini.google.com``. Host-only
+   ``__Host-`` and third-party ``__Secure-3P*`` cookies are skipped.
 3. Decrypts Chrome's ``v10`` cookie values with pure-Python AES
    (standard library only — no ``openssl``, no pip packages):
 
@@ -80,39 +83,49 @@ import subprocess
 import sys
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 
-# The two cookies a Gemini session cannot work without. Everything
-# else is optional and included when present: legacy SID/HSID/SSID/
-# APISID (modern profiles often lack the first three), and the modern
-# __Secure-/SIDCC session stack Google sets on .google.com today, plus
-# the host-only __Host- login cookies when a profile has them. NID and
-# other preference/advertising cookies are deliberately NOT collected.
+# The two cookies a Gemini session cannot work without.
+#
+# Live evidence (Ted, Brave Pro, 2026-12-11) drives the sets below:
+# SSID + SAPISID + __Secure-1PSID imported and served requests fine,
+# while the same session PLUS __Secure-1PSIDTS/CC, __Secure-1PAPISID,
+# __Secure-3PSID/TS/CC, __Secure-3PAPISID and __Host-1PLSID/3PLSID got
+# HTTP 302 from gemini.google.com. __Host-* cookies are host-only
+# login cookies (accounts.google.com) and __Secure-3P* are third-party
+# context cookies: a browser would never send either to
+# gemini.google.com, and replaying them can make Google treat the
+# request as a mismatched/rotated session. So:
+#   MINIMAL   the proven set, always tried first and stored on success
+#   EXTENDED  minimal + first-party rotating extras, validation
+#             fallback only, stored only if it is what validated
+#   NEVER     recognised so old stacks can be healed, never sent
+# NID and other preference/advertising cookies are not collected.
 CORE_COOKIES = ("__Secure-1PSID", "SAPISID")
 LEGACY_COOKIES = ("SID", "HSID", "SSID", "APISID")
-MODERN_COOKIES = (
-    "__Secure-1PSIDTS", "__Secure-1PSIDCC", "__Secure-1PAPISID",
-    "__Secure-3PSID", "__Secure-3PSIDTS", "__Secure-3PSIDCC",
-    "__Secure-3PAPISID", "SIDCC", "__Host-1PLSID", "__Host-3PLSID",
-)
-# Canonical order for the stored cookie string (stable, all present).
-SESSION_COOKIES = (
-    "SID", "HSID", "SSID", "APISID", "SAPISID", "SIDCC",
-    "__Secure-1PSID", "__Secure-1PSIDTS", "__Secure-1PSIDCC",
-    "__Secure-1PAPISID", "__Secure-3PSID", "__Secure-3PSIDTS",
-    "__Secure-3PSIDCC", "__Secure-3PAPISID",
-    "__Host-1PLSID", "__Host-3PLSID",
-)
+MINIMAL_COOKIES = ("SID", "HSID", "SSID", "APISID", "SAPISID",
+                   "__Secure-1PSID")
+EXTENDED_COOKIES = ("SIDCC", "__Secure-1PSIDTS", "__Secure-1PSIDCC",
+                    "__Secure-1PAPISID")
+NEVER_SEND_COOKIES = ("__Secure-3PSID", "__Secure-3PSIDTS",
+                      "__Secure-3PSIDCC", "__Secure-3PAPISID",
+                      "__Host-1PLSID", "__Host-3PLSID")
+MODERN_COOKIES = EXTENDED_COOKIES
+# Sendable names in canonical order; KNOWN adds the never-send names
+# purely so diagnostics/healing can recognise an old large stack.
+SESSION_COOKIES = ("SID", "HSID", "SSID", "APISID", "SAPISID", "SIDCC",
+                   "__Secure-1PSID", "__Secure-1PSIDTS",
+                   "__Secure-1PSIDCC", "__Secure-1PAPISID")
+KNOWN_COOKIES = SESSION_COOKIES + NEVER_SEND_COOKIES
 # Backwards-compatible name: what is REQUIRED is now just the core.
 REQUIRED_COOKIES = CORE_COOKIES
 COOKIE_HOSTS = (".google.com", "google.com", ".gemini.google.com",
-                "gemini.google.com", "accounts.google.com")
+                "gemini.google.com")
 # When the same name exists on several hosts, the .google.com session
-# cookie is the one Gemini sees; __Host- cookies are host-only by
-# definition, so their own host wins for them.
+# cookie is the one Gemini sees, so it always wins.
 _HOST_PREFERENCE = {".google.com": 0, "gemini.google.com": 1,
-                    ".gemini.google.com": 1, "google.com": 2,
-                    "accounts.google.com": 3}
+                    ".gemini.google.com": 1, "google.com": 2}
 GEMINI_APP_URL = "https://gemini.google.com/app"
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
 
@@ -125,11 +138,49 @@ class CaptureError(Exception):
 # Cookie-string helpers (also used by the tests)
 # ---------------------------------------------------------------------------
 
-def build_cookie_string(values):
-    """Canonical cookie string: known session cookies only, stable
-    order, every one that is present (core + legacy + modern)."""
+def build_cookie_string(values, extended=False):
+    """Canonical cookie string, stable order.
+
+    Default is the live-proven MINIMAL set. ``extended=True`` adds the
+    first-party rotating extras (validation fallback only).
+    __Host-*/__Secure-3P* are never included either way.
+    """
+    names = SESSION_COOKIES if extended else MINIMAL_COOKIES
     return "; ".join("%s=%s" % (name, values[name])
-                     for name in SESSION_COOKIES if values.get(name))
+                     for name in names if values.get(name))
+
+
+def normalise_cookie_string(cookie_str, extended=False):
+    """Reduce any known stack to the minimal (or extended 1P) set.
+
+    Strings without the core cookies are returned untouched, so
+    diagnostics can still report what was actually supplied.
+    """
+    pairs = parse_cookie_string(cookie_str or "")
+    if not all(pairs.get(n) for n in CORE_COOKIES):
+        return cookie_str or ""
+    return build_cookie_string(pairs, extended=extended)
+
+
+def heal_cookie_string(cookie_str):
+    """Heal a stored cookie string for upstream use.
+
+    A stack containing never-send cookies was never validated in that
+    form by this code, so it drops to the proven minimal set. A clean
+    minimal/extended-1P string is kept as-is (extended may be exactly
+    what validated at import). Unknown names are dropped.
+    """
+    pairs = parse_cookie_string(cookie_str or "")
+    if not all(pairs.get(n) for n in CORE_COOKIES):
+        return cookie_str or ""
+    if any(pairs.get(n) for n in NEVER_SEND_COOKIES):
+        return build_cookie_string(pairs)
+    return build_cookie_string(pairs, extended=True)
+
+
+def cookie_names(cookie_str):
+    pairs = parse_cookie_string(cookie_str or "")
+    return [n for n in KNOWN_COOKIES if pairs.get(n)]
 
 
 def cookie_identity(cookie_str):
@@ -606,16 +657,9 @@ def read_profile_cookies(profile):
     for host, name, encrypted in rows:
         if name not in SESSION_COOKIES or host not in COOKIE_HOSTS:
             continue
-        if name.startswith("__Host-"):
-            # Host-only login cookies: only meaningful from their own
-            # host, never from a dotted parent domain.
-            if host.startswith("."):
-                continue
-            rank = 0
-        elif host == "accounts.google.com":
-            continue  # the .google.com session is the one Gemini sees
-        else:
-            rank = _HOST_PREFERENCE.get(host, 9)
+        # SESSION_COOKIES excludes __Host-*/__Secure-3P*, and
+        # accounts.google.com is not a cookie host here at all.
+        rank = _HOST_PREFERENCE.get(host, 9)
         if name not in candidates or rank < candidates[name][0]:
             candidates[name] = (rank, encrypted)
     for name, (_rank, encrypted) in candidates.items():
@@ -632,33 +676,132 @@ def read_profile_cookies(profile):
     return values, diagnostics
 
 
-def validate_cookie_string(cookie_str, timeout=15):
-    """Lightweight signed-in check against gemini.google.com.
-
-    Returns (validated, detail): validated is True when the app page
-    loads with the signed-in XSRF token (``SNlM0e``), False when it
-    loads as signed-out, and None when the check itself could not run
-    (no network, …). Never logs or returns cookie values.
-    """
-    req = urllib.request.Request(
-        GEMINI_APP_URL,
-        headers={"Cookie": cookie_str, "User-Agent": USER_AGENT},
-    )
+def _redirect_label(url):
+    """Host + path of a redirect target, never its query (secrets)."""
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        parts = urllib.parse.urlsplit(url or "")
+    except ValueError:
+        return ""
+    if not parts.netloc:
+        return parts.path or ""
+    return "%s%s" % (parts.netloc, parts.path or "/")
+
+
+class _RecordingRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follow redirects normally, remembering where they went.
+
+    Plain urlopen surfaces a bare HTTP 302 when a redirect chain
+    loops or is refused, which says nothing. Recording host+path
+    (query stripped) makes the next failure diagnosable: a bounce to
+    accounts.google.com/ServiceLogin means the session was rejected,
+    not that the network is down.
+    """
+
+    def __init__(self):
+        self.chain = []
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        self.chain.append((code, _redirect_label(newurl)))
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def normalise_auth_user(auth_user):
+    """Google account index as a clean string; default account = ''."""
+    if auth_user is None or str(auth_user).strip() == "":
+        return ""
+    try:
+        index = int(str(auth_user).strip())
+    except ValueError:
+        return ""
+    return str(index) if index > 0 else ""
+
+
+def validate_cookie_string(cookie_str, timeout=15, auth_user=None):
+    """Signed-in check of ONE exact cookie string against Gemini.
+
+    Returns (validated, detail): True when the app page loads with
+    the signed-in XSRF token (``SNlM0e``), False when Gemini rejects
+    or serves it signed-out, None when the check itself could not run
+    (no network, ...). Detail carries status + redirect host/path
+    (query stripped) and cookie NAMES only, never values.
+    """
+    auth_user = normalise_auth_user(auth_user)
+    url = GEMINI_APP_URL
+    headers = {"Cookie": cookie_str, "User-Agent": USER_AGENT}
+    if auth_user:
+        url = "https://gemini.google.com/u/%s/app" % auth_user
+        headers["X-Goog-AuthUser"] = auth_user
+    handler = _RecordingRedirectHandler()
+    opener = urllib.request.build_opener(handler)
+    req = urllib.request.Request(url, headers=headers)
+    names = ", ".join(cookie_names(cookie_str)) or "none"
+
+    def trail(extra_url=None):
+        hops = ["HTTP %d -> %s" % hop for hop in handler.chain if hop[1]]
+        if extra_url and _redirect_label(extra_url):
+            label = _redirect_label(extra_url)
+            if not hops or label not in hops[-1]:
+                hops.append("-> %s" % label)
+        return (" (redirects: %s)" % "; ".join(hops)) if hops else ""
+
+    try:
+        with opener.open(req, timeout=timeout) as resp:
             body = resp.read().decode("utf-8", "replace")
             status = resp.status
+            final_url = resp.geturl()
     except urllib.error.HTTPError as exc:
-        return False, "gemini.google.com returned HTTP %d" % exc.code
+        location = exc.headers.get("Location") if exc.headers else None
+        hint = ""
+        if location and "accounts.google.com" in location:
+            hint = ("; Gemini bounced the session to Google sign-in, so "
+                    "these cookies were rejected or have rotated")
+        return False, ("gemini.google.com returned HTTP %d%s%s "
+                       "(cookie names sent: %s)"
+                       % (exc.code, trail(location), hint, names))
     except (urllib.error.URLError, OSError) as exc:
         return None, "validation request failed: %s" % exc
     if status != 200:
-        return False, "gemini.google.com returned HTTP %d" % status
+        return False, ("gemini.google.com returned HTTP %d%s "
+                       "(cookie names sent: %s)"
+                       % (status, trail(final_url), names))
     if "SNlM0e" in body:
         return True, "app page loaded as signed-in"
-    names = [n for n in SESSION_COOKIES if parse_cookie_string(cookie_str).get(n)]
-    return False, ("app page loaded but no signed-in session found "
-                   "(cookie names sent: %s)" % (", ".join(names) or "none"))
+    return False, ("app page loaded but no signed-in session found%s "
+                   "(cookie names sent: %s)" % (trail(final_url), names))
+
+
+def resolve_validated_cookie(cookie_str, timeout=15, auth_user=None):
+    """Pick the cookie set Gemini actually accepts.
+
+    Tries the live-proven minimal set first; only if Gemini rejects
+    it (and first-party extras exist) tries minimal + 1P extras.
+    __Host-*/__Secure-3P* are never tried. Returns
+    (validated, detail, chosen_cookie_string): on success the chosen
+    string is exactly what validated; on failure/inconclusive it is
+    the minimal set, the safest thing to store. An inconclusive
+    check (None: no network) does not burn a second request.
+    """
+    pairs = parse_cookie_string(cookie_str or "")
+    minimal = build_cookie_string(pairs)
+    extended = build_cookie_string(pairs, extended=True)
+
+    def check(candidate):
+        if normalise_auth_user(auth_user):
+            return validate_cookie_string(candidate, timeout=timeout,
+                                          auth_user=auth_user)
+        return validate_cookie_string(candidate, timeout=timeout)
+
+    validated, detail = check(minimal)
+    if validated is not False or extended == minimal:
+        return validated, detail, minimal
+    ext_validated, ext_detail = check(extended)
+    if ext_validated is True:
+        return True, ("%s (minimal set rejected: %s; first-party "
+                      "extended set accepted)" % (ext_detail, detail)), extended
+    if ext_validated is None:
+        return None, ext_detail, minimal
+    return False, ("minimal set: %s | extended first-party set: %s"
+                   % (detail, ext_detail)), minimal
 
 
 def capture_all(validate=True, browsers=None):
@@ -692,9 +835,13 @@ def capture_all(validate=True, browsers=None):
         if diagnostics:
             result["error"] = "; ".join(diagnostics)
         if not result["missing"]:
+            # Minimal first, 1P extras only as fallback; store
+            # exactly the set that validated (minimal if unchecked).
             result["cookie"] = build_cookie_string(values)
             if validate:
-                validated, detail = validate_cookie_string(result["cookie"])
+                validated, detail, chosen = resolve_validated_cookie(
+                    build_cookie_string(values, extended=True))
+                result["cookie"] = chosen
                 result["validated"] = validated
                 result["validation_detail"] = detail
             else:

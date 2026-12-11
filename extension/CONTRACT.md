@@ -41,17 +41,17 @@ been removed.
 }
 ```
 
-- `cookie` (string, required): known Gemini session cookies joined
-  with `"; "` in canonical order (SID, HSID, SSID, APISID, SAPISID,
+- `cookie` (string, required): minimal session cookies plus
+  first-party extras when present (SID, HSID, SSID, APISID, SAPISID,
   SIDCC, `__Secure-1PSID`, `__Secure-1PSIDTS`, `__Secure-1PSIDCC`,
-  `__Secure-1PAPISID`, `__Secure-3PSID`, `__Secure-3PSIDTS`,
-  `__Secure-3PSIDCC`, `__Secure-3PAPISID`, `__Host-1PLSID`,
-  `__Host-3PLSID` — whichever are present). Only `__Secure-1PSID` and
-  `SAPISID` are required; the extension checks the admin key and
-  gateway address first, then the core cookies. The server must still
-  validate, reject a missing core with HTTP 400 naming the missing and
-  found cookie NAMES (never values), and let live validation decide
-  the rest.
+  `__Secure-1PAPISID`). `__Host-*` and `__Secure-3P*` are never sent.
+  Only `__Secure-1PSID` and `SAPISID` are required. The server
+  validates minimal first, 1P extras as fallback, stores exactly
+  the set that validated, and rejects a missing core with HTTP 400
+  naming cookie NAMES only.
+- `auth_user` (string, optional): Google account index from a
+  `gemini.google.com/u/N/` tab (omitted for the default account).
+  Dedup is by session identity + auth_user.
 - `label` (string, optional): human-readable name for the account in
   the dashboard. Defaults to `"Chrome extension"` in Chromium
   browsers and `"Firefox extension"` in Firefox when omitted.

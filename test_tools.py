@@ -1000,11 +1000,17 @@ class TestExtensionPopup(unittest.TestCase):
                       text)
         self.assertNotIn("REQUIRED_COOKIES", text)
         for modern in ("__Secure-1PSIDTS", "__Secure-1PSIDCC",
-                       "__Secure-1PAPISID", "__Secure-3PSID",
-                       "__Secure-3PSIDTS", "__Secure-3PSIDCC",
-                       "__Secure-3PAPISID", "SIDCC",
-                       "__Host-1PLSID", "__Host-3PLSID"):
+                       "__Secure-1PAPISID", "SIDCC"):
             self.assertIn(modern, text)
+        # Never read/sent: host-only and third-party cookies (the
+        # live HTTP 302 stack). Names may appear in comments only.
+        session = text[text.index("const SESSION_COOKIES"):
+                       text.index("];", text.index("const SESSION_COOKIES"))]
+        for never in ("__Secure-3PSID", "__Secure-3PAPISID",
+                      "__Host-1PLSID", "__Host-3PLSID"):
+            self.assertNotIn(never, session)
+        self.assertIn("currentAuthUser", text)
+        self.assertIn("auth_user", text)
         # Admin key is validated before cookies are even read.
         flow = text[text.index('connectBtn.addEventListener'):]
         self.assertLess(flow.index("if (!adminKey)"),

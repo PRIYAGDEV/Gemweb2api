@@ -32,23 +32,22 @@ function storageSet(area, items) {
   return new Promise((resolve) => ext.storage[area].set(items, resolve));
 }
 
-/* Only TWO cookies are required. Modern Google sessions (seen live in
- * Brave, Dec 2026: a signed-in Pro account with SSID + SAPISID +
- * __Secure-1PSID and no SID/HSID/APISID at all) must connect — the old
- * six-cookie checklist rejected exactly that account. Legacy cookies
- * are included when present, the modern __Secure-/SIDCC session stack
- * is collected too, and the server's live signed-in check against
- * gemini.google.com is the judge. NID and other preference/advertising
- * cookies are deliberately never read. Keep these lists in step with
- * capture_cookies.py (CORE_COOKIES / SESSION_COOKIES). */
+/* Only TWO cookies are required. Modern Google sessions often have
+ * no SID/HSID/APISID at all. Live lesson (2026-12-11): a Brave Pro
+ * session worked with SSID + SAPISID + __Secure-1PSID, but replaying
+ * the whole modern stack got HTTP 302 from Gemini. So this extension
+ * reads the proven minimal set plus first-party extras ONLY (the
+ * server tries minimal first, extras as fallback), and never reads
+ * host-only __Host-* login cookies or third-party __Secure-3P*
+ * cookies, which a browser would not send to gemini.google.com.
+ * NID/preference cookies are never read either. Keep in step with
+ * capture_cookies.py (MINIMAL_COOKIES / SESSION_COOKIES). */
 const CORE_COOKIES = ["__Secure-1PSID", "SAPISID"];
 const LEGACY_COOKIES = ["SID", "HSID", "SSID", "APISID"];
 const SESSION_COOKIES = [
   "SID", "HSID", "SSID", "APISID", "SAPISID", "SIDCC",
   "__Secure-1PSID", "__Secure-1PSIDTS", "__Secure-1PSIDCC",
-  "__Secure-1PAPISID", "__Secure-3PSID", "__Secure-3PSIDTS",
-  "__Secure-3PSIDCC", "__Secure-3PAPISID",
-  "__Host-1PLSID", "__Host-3PLSID",
+  "__Secure-1PAPISID",
 ];
 const DEFAULT_SERVER = "http://localhost:8081";
 const DEFAULT_LABEL = (typeof browser !== "undefined" && browser.cookies)
@@ -116,12 +115,10 @@ openDashBtn.addEventListener("click", () => {
  * everything under google.com (the .google.com __Secure- stack and
  * host-only google.com cookies), and gemini.google.com again for
  * browsers whose domain matching is picky. When a name exists on
- * several hosts the .google.com session cookie wins (it is the one
- * Gemini sees); __Host- cookies are host-only, so their own host wins
- * for them and dotted parents never count. */
+ * several hosts the .google.com session cookie always wins (it is
+ * the one Gemini sees); accounts.google.com never counts. */
 function cookieRank(c) {
   const domain = c.domain || "";
-  if (c.name.startsWith("__Host-")) return domain.startsWith(".") ? 99 : 0;
   if (domain === ".google.com") return 0;
   if (domain === "gemini.google.com" || domain === ".gemini.google.com") return 1;
   if (domain === "google.com") return 2;
@@ -151,6 +148,20 @@ async function readGeminiCookies() {
   const found = new Map();
   for (const [name, entry] of best) found.set(name, entry.value);
   return found;
+}
+
+/* Google cookies are shared across every account signed in to one
+ * browser profile; /u/N/ in the tab URL is what selects among them.
+ * Pass that index to the server so it can use /u/N/ + X-Goog-AuthUser
+ * upstream. Default account (no /u/, or /u/0/) sends nothing. */
+async function currentAuthUser() {
+  try {
+    const tabs = await ext.tabs.query({ active: true, currentWindow: true });
+    const url = (tabs && tabs[0] && tabs[0].url) || "";
+    const m = url.match(/^https:\/\/gemini\.google\.com\/u\/(\d+)\//);
+    if (m && Number(m[1]) > 0) return m[1];
+  } catch (e) { /* no tab access: default account */ }
+  return "";
 }
 
 connectBtn.addEventListener("click", async () => {
@@ -221,6 +232,7 @@ connectBtn.addEventListener("click", async () => {
       .map((name) => name + "=" + cookies.get(name))
       .join("; ");
 
+    const authUser = await currentAuthUser();
     showStatus("info", "Sending account to your local server…");
     let resp;
     try {
@@ -234,6 +246,7 @@ connectBtn.addEventListener("click", async () => {
           cookie: cookieString,
           label,
           source: "extension",
+          auth_user: authUser || undefined,
         }),
       });
     } catch (e) {
@@ -279,7 +292,8 @@ connectBtn.addEventListener("click", async () => {
         "err",
         "The server refused the cookies (HTTP " + resp.status + ")." +
           (detail ? "<br>" + esc(detail) : "") +
-          "<br>Try signing out and back in at gemini.google.com, then try again."
+          "<br>Refresh gemini.google.com in this browser, check the " +
+          "account showing is the one you want, then try again."
       );
       return;
     }
@@ -298,6 +312,12 @@ connectBtn.addEventListener("click", async () => {
         (modernSession
           ? "<br>Modern Google session detected (no old SID/HSID/APISID " +
             "cookies — that is normal now)."
+          : "") +
+        (authUser
+          ? "<br>Google account /u/" + esc(authUser) + "/ recorded. " +
+            "Cookies are shared across accounts in this browser " +
+            "profile, so if Gemini ever answers as the wrong account, " +
+            "use a separate browser profile for this one."
           : "") +
         "<br>It's now available in the server's account list."
     );

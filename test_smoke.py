@@ -1935,10 +1935,98 @@ def main():
                            "__Secure-1PSIDCC": "m5", "SIDCC": "m6",
                            "__Secure-3PSID": "m7"}
             modern_cookie = cc.build_cookie_string(modern_vals)
-            check("modern cookie string keeps modern stack, stable order",
-                  cc.parse_cookie_string(modern_cookie) == modern_vals
+            check("cookie string defaults to proven minimal set",
+                  cc.parse_cookie_string(modern_cookie) == {
+                      k: modern_vals[k]
+                      for k in ("SSID", "SAPISID", "__Secure-1PSID")}
                   and modern_cookie.index("SAPISID=") < modern_cookie.index("__Secure-1PSID="),
                   modern_cookie)
+
+            # Ted live 2026-12-11: the full 13-name stack got HTTP 302,
+            # SSID+SAPISID+1PSID worked. Mocked upstream rejects any
+            # extra, accepts minimal; import must still connect and
+            # store ONLY the minimal set.
+            ted_vals = {"SSID": "t1", "SAPISID": "tedsecret1",
+                        "__Secure-1PSID": "t3", "__Secure-1PSIDTS": "t4",
+                        "__Secure-1PSIDCC": "t5", "__Secure-1PAPISID": "t6",
+                        "__Secure-3PSID": "t7", "__Secure-3PSIDTS": "t8",
+                        "__Secure-3PSIDCC": "t9", "__Secure-3PAPISID": "t10",
+                        "__Host-1PLSID": "t11", "__Host-3PLSID": "t12"}
+            ted_stack = "; ".join("%s=%s" % kv for kv in ted_vals.items())
+            _sent = []
+            def _picky(cookie_str, timeout=15, auth_user=None):
+                _sent.append((cookie_str, auth_user))
+                names = set(cc.parse_cookie_string(cookie_str))
+                if names - set(cc.MINIMAL_COOKIES):
+                    return False, "gemini.google.com returned HTTP 302"
+                return True, "app page loaded as signed-in"
+            cc.validate_cookie_string = _picky
+            try:
+                status, body = http(port, "POST", "/admin/capture-cookies",
+                                    {"cookie": ted_stack, "label": "Ted stack",
+                                     "source": "extension"}, headers=admin)
+                _stored = next(a for a in gw.load_accounts()
+                               if a["id"] == body.get("account_id"))
+                check("Ted 13-cookie stack connects on minimal set",
+                      status == 201
+                      and set(cc.parse_cookie_string(_stored["cookie"]))
+                      == {"SSID", "SAPISID", "__Secure-1PSID"}
+                      and all("__Host-" not in c and "3P" not in c
+                              for c, _a in _sent),
+                      (status, body, _sent))
+                # /u/5/ same shared cookies = separate account record,
+                # validated with that authuser.
+                status, body5 = http(port, "POST", "/admin/capture-cookies",
+                                     {"cookie": ted_stack, "label": "Second",
+                                      "source": "extension",
+                                      "auth_user": "5"}, headers=admin)
+                check("authuser /u/5/ is separate, validated as 5",
+                      status == 201 and body5.get("account_id") != body.get("account_id")
+                      and _sent[-1][1] == "5"
+                      and next(a for a in gw.load_accounts()
+                               if a["id"] == body5["account_id"])["auth_user"] == "5",
+                      (status, body5, _sent[-1]))
+                # Extended fallback: minimal rejected, 1P extras accepted
+                def _needs_extras(cookie_str, timeout=15, auth_user=None):
+                    if "__Secure-1PSIDTS" in cookie_str:
+                        return True, "app page loaded as signed-in"
+                    return False, "gemini.google.com returned HTTP 302"
+                cc.validate_cookie_string = _needs_extras
+                _v, _d, _chosen = cc.resolve_validated_cookie(ted_stack)
+                check("1P extras only as fallback, chosen set stored",
+                      _v is True and "__Secure-1PSIDTS" in _chosen
+                      and "__Host-" not in _chosen and "3PSID" not in _chosen,
+                      (_v, _d, _chosen))
+            finally:
+                cc.validate_cookie_string = orig_validate
+            check("legacy six and modern three unchanged; stack heals",
+                  cc.normalise_cookie_string(
+                      "SID=a; HSID=b; SSID=c; APISID=d; SAPISID=e; "
+                      "__Secure-1PSID=f")
+                  == "SID=a; HSID=b; SSID=c; APISID=d; SAPISID=e; "
+                     "__Secure-1PSID=f"
+                  and cc.heal_cookie_string(ted_stack)
+                  == "SSID=t1; SAPISID=tedsecret1; __Secure-1PSID=t3"
+                  and cc._redirect_label(
+                      "https://accounts.google.com/ServiceLogin?token=SECRET")
+                  == "accounts.google.com/ServiceLogin")
+            # Stored large stack heals on upstream use
+            gw._ctx_set(account={"id": "acc_heal", "cookie": ted_stack,
+                                 "auth_user": "5"})
+            try:
+                _c, _sap = gw.load_cookie()
+                check("stored large stack heals; authuser prefix/header",
+                      set(cc.parse_cookie_string(_c))
+                      == {"SSID", "SAPISID", "__Secure-1PSID"}
+                      and gw._account_prefix() == "/u/5"
+                      and gw._gemini_headers().get("X-Goog-AuthUser") == "5",
+                      _c)
+            finally:
+                gw._ctx_set(account=None)
+            # Do not pollute the plan tests below with unknown accounts.
+            for _a in list(gw.load_accounts()):
+                if _a.get("label") in ("Ted stack", "Second"):
+                    gw.delete_account(_a["id"])
             check("cookie identity falls back to 1PSID hash",
                   cc.cookie_identity("__Secure-1PSID=abc").startswith("__Secure-1PSID:")
                   and "abc" not in cc.cookie_identity("__Secure-1PSID=abc")

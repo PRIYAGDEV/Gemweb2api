@@ -68,12 +68,8 @@ the popup says so.
 - The popup reads the Gemini session cookies your browser actually has
   via the browser. Only `__Secure-1PSID` and `SAPISID` are required —
   modern Google sessions (seen live in Brave) often have no
-  `SID`/`HSID`/`APISID` at all. Legacy cookies and the modern stack
-  (`__Secure-1PSIDTS`, `__Secure-1PSIDCC`, `__Secure-1PAPISID`,
-  `__Secure-3PSID`, `__Secure-3PSIDTS`, `__Secure-3PSIDCC`,
-  `__Secure-3PAPISID`, `SIDCC`, `__Host-1PLSID`, `__Host-3PLSID`) are
-  included when present; `NID` and other preference/ad cookies are
-  never read. The admin key and gateway address are checked before
+  `SID`/`HSID`/`APISID` at all. The server validates the proven minimal set first (core + `SSID`/legacy when present); first-party extras (`__Secure-1PSIDTS/CC`, `__Secure-1PAPISID`, `SIDCC`) are only a fallback, and host-only `__Host-*` / third-party `__Secure-3P*` cookies are never sent to Gemini — replaying that whole stack got HTTP 302 live for a session that worked minimal. If the tab is `gemini.google.com/u/N/`, the extension also records that account index (`auth_user`); cookies are shared across accounts in one browser profile, so a separate profile is the reliable isolation if Gemini ever answers as the wrong account. `NID` and other
+  preference/ad cookies are never read. The admin key and gateway address are checked before
   cookies, and the server's live signed-in check is the judge. It reads
   them via the browser
   `cookies` API and POSTs them to your own local server at

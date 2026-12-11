@@ -864,13 +864,32 @@ def _ctx_set(**kwargs):
         setattr(_request_ctx, key, value)
 
 
+def _heal_cookie(cookie_str):
+    """Upstream-safe cookie string (see capture_cookies.heal_*).
+
+    A stored stack with __Host-*/__Secure-3P* cookies drops to the
+    live-proven minimal set: replaying those got HTTP 302 from
+    Gemini for a session that worked minimal (2026-12-11).
+    """
+    if capture_cookies is not None and cookie_str:
+        try:
+            return capture_cookies.heal_cookie_string(cookie_str)
+        except Exception:  # noqa: BLE001 - never break auth on healing
+            pass
+    return cookie_str
+
+
 def _cookie_from_text(cookie_str):
-    """Split a cookie string into (cookie_string, sapisid)."""
+    """Split a cookie string into (healed_cookie_string, sapisid)."""
     if cookie_str.startswith("{"):
         data = json.loads(cookie_str)
-        return data.get("cookie", ""), data.get("sapisid", "") or None
-    pairs = dict(p.split("=", 1) for p in cookie_str.split("; ") if "=" in p)
-    return cookie_str, pairs.get("SAPISID") or None
+        healed = _heal_cookie(data.get("cookie", ""))
+        pairs = dict(p.split("=", 1) for p in healed.split("; ")
+                     if "=" in p)
+        return healed, data.get("sapisid", "") or pairs.get("SAPISID") or None
+    healed = _heal_cookie(cookie_str)
+    pairs = dict(p.split("=", 1) for p in healed.split("; ") if "=" in p)
+    return healed, pairs.get("SAPISID") or None
 
 
 _cookie_cache = {"text": "", "sapisid": None, "mtime": 0}
@@ -917,6 +936,7 @@ def load_cookie():
             cookie_str = content
             pairs = dict(p.split("=", 1) for p in cookie_str.split("; ") if "=" in p)
             sapisid = pairs.get("SAPISID", "")
+        cookie_str = _heal_cookie(cookie_str)
         _cookie_cache.update(
             {"text": cookie_str, "sapisid": sapisid or None, "mtime": mtime}
         )
@@ -934,11 +954,26 @@ def make_sapisidhash(sapisid):
     return "SAPISIDHASH %d_%s" % (ts, digest)
 
 
-def _account_prefix():
-    auth_user = CONFIG.get("auth_user")
-    if auth_user is None or str(auth_user) == "":
-        return ""
-    return "/u/%s" % auth_user
+def _effective_auth_user(account=None):
+    """Google account index for this request, '' for the default.
+
+    Cookies are shared across every Google account signed in to one
+    browser profile; /u/N/ + X-Goog-AuthUser is what selects among
+    them. The leased account's stored index wins over global config.
+    """
+    if account is None:
+        account = _ctx_account()
+    raw = (account or {}).get("auth_user")
+    if raw is None or str(raw).strip() == "":
+        raw = CONFIG.get("auth_user")
+    if capture_cookies is not None:
+        return capture_cookies.normalise_auth_user(raw)
+    return str(raw).strip() if raw not in (None, "", 0, "0") else ""
+
+
+def _account_prefix(account=None):
+    auth_user = _effective_auth_user(account)
+    return "/u/%s" % auth_user if auth_user else ""
 
 
 def _ssl_context():
@@ -963,8 +998,8 @@ def _gemini_headers(extra=None):
         "X-Same-Domain": "1",
         "User-Agent": USER_AGENT,
     }
-    if _account_prefix():
-        headers["X-Goog-AuthUser"] = str(CONFIG["auth_user"])
+    if _effective_auth_user():
+        headers["X-Goog-AuthUser"] = _effective_auth_user()
     cookie_str, sapisid = load_cookie()
     if cookie_str:
         headers["Cookie"] = cookie_str
@@ -1799,7 +1834,10 @@ def _detect_mime(data, fallback="image/png"):
 def _page_tokens():
     """Scrape WIZ_global_data tokens from the Gemini app page (cached 10 min)."""
     now = time.time()
-    if now - _page_tokens["ts"] < 600 and _page_tokens["tokens"]:
+    cache_key = "%s|%s" % ((_ctx_account() or {}).get("id", ""),
+                           _effective_auth_user())
+    if (now - _page_tokens["ts"] < 600 and _page_tokens["tokens"]
+            and _page_tokens.get("key") == cache_key):
         return _page_tokens["tokens"]
     tokens = {}
     try:
@@ -1809,6 +1847,8 @@ def _page_tokens():
             headers["Cookie"] = cookie_str
         if sapisid:
             headers["Authorization"] = make_sapisidhash(sapisid)
+        if _effective_auth_user():
+            headers["X-Goog-AuthUser"] = _effective_auth_user()
         req = urllib.request.Request(
             "%s%s/app" % (GEMINI_ORIGIN, _account_prefix()), headers=headers
         )
@@ -1824,7 +1864,7 @@ def _page_tokens():
                 tokens[key] = match.group(1)
     except Exception as exc:  # noqa: BLE001 - uploads fall back to defaults
         log("Page token fetch failed: %s" % exc)
-    _page_tokens.update({"tokens": tokens, "ts": now})
+    _page_tokens.update({"tokens": tokens, "ts": now, "key": cache_key})
     return tokens
 
 
@@ -3353,12 +3393,10 @@ def _fetch_account_app_page(account, timeout=15):
         cookie_str, sapisid = _cookie_from_text(cookie_str)
     except (ValueError, AttributeError):
         sapisid = None
-    auth_user = (account or {}).get("auth_user")
-    if auth_user is None or str(auth_user) == "":
-        prefix = _account_prefix()
-    else:
-        prefix = "/u/%s" % auth_user
+    prefix = _account_prefix(account)
     headers = {"User-Agent": USER_AGENT, "Cookie": cookie_str}
+    if _effective_auth_user(account):
+        headers["X-Goog-AuthUser"] = _effective_auth_user(account)
     if sapisid:
         headers["Authorization"] = make_sapisidhash(sapisid)
     try:
@@ -4542,7 +4580,9 @@ class Handler(BaseHTTPRequestHandler):
             for account in load_accounts():
                 existing = capture_cookies.cookie_identity(
                     account.get("cookie", "") or "")
-                if existing and existing == identity:
+                if (existing and existing == identity
+                        and not capture_cookies.normalise_auth_user(
+                            account.get("auth_user"))):
                     return self._send_json({
                         "account": _public_account(account),
                         "already_exists": True,
@@ -4584,8 +4624,10 @@ class Handler(BaseHTTPRequestHandler):
         """
         pairs = capture_cookies.parse_cookie_string(cookie)
         missing = [n for n in capture_cookies.CORE_COOKIES if not pairs.get(n)]
-        found_names = [n for n in capture_cookies.SESSION_COOKIES
+        found_names = [n for n in capture_cookies.KNOWN_COOKIES
                        if pairs.get(n)]
+        auth_user = capture_cookies.normalise_auth_user(
+            body.get("auth_user"))
         if missing:
             return self._send_error_json(
                 "Core Gemini cookies missing: %s (found: %s). Only "
@@ -4593,25 +4635,37 @@ class Handler(BaseHTTPRequestHandler):
                 "gemini.google.com, sign in, then try Import again."
                 % (", ".join(missing), ", ".join(found_names) or "none"),
                 400, "incomplete_cookies")
+        # Proven minimal set first; 1P extras only if minimal is
+        # rejected. __Host-*/__Secure-3P* are never sent: replaying
+        # that stack got HTTP 302 live for a working session.
         cookie = capture_cookies.build_cookie_string(pairs)
         label = (body.get("label") or "").strip() or "Extension"
         validate = bool(body.get("validate", True))
         validated, detail = None, "validation skipped"
         if validate:
-            validated, detail = capture_cookies.validate_cookie_string(cookie)
+            validated, detail, cookie = (
+                capture_cookies.resolve_validated_cookie(
+                    capture_cookies.build_cookie_string(pairs, extended=True),
+                    auth_user=auth_user or None))
             if validated is False:
                 return self._send_error_json(
-                    "Gemini did not accept this session: %s. Cookie "
-                    "names sent (never values): %s. Sign out and back "
-                    "in at gemini.google.com in this browser, then "
-                    "Import again." % (detail, ", ".join(found_names)),
+                    "Gemini did not accept this session: %s. Core "
+                    "cookies were present, so this is a rejected or "
+                    "rotated session, not a missing-cookie problem. "
+                    "Refresh gemini.google.com in this browser (make "
+                    "sure the account you want is the one showing), "
+                    "then Import again; signing out and back in is "
+                    "the last resort. Cookie names supplied (never "
+                    "values): %s." % (detail, ", ".join(found_names)),
                     422, "cookie_invalid")
         identity = capture_cookies.cookie_identity(cookie)
         if identity:
             for account in load_accounts():
                 existing = capture_cookies.cookie_identity(
                     account.get("cookie", "") or "")
-                if existing and existing == identity:
+                if (existing and existing == identity
+                        and capture_cookies.normalise_auth_user(
+                            account.get("auth_user")) == auth_user):
                     public = _public_account(account)
                     return self._send_json({
                         "ok": True,
@@ -4622,7 +4676,7 @@ class Handler(BaseHTTPRequestHandler):
                         "already_exists": True,
                         "account": public,
                     }, status=200)
-        account = add_account(label, cookie=cookie)
+        account = add_account(label, cookie=cookie, auth_user=auth_user or None)
         _detect_plan_soon(account["id"])
         _audit("account.capture", account_id=account["id"], source="extension")
         log("Captured cookies from browser extension (validated=%s)" % validated)
@@ -4651,7 +4705,7 @@ class Handler(BaseHTTPRequestHandler):
                 if problem:
                     return self._send_error_json(problem, 400,
                                                  "incomplete_cookies")
-            account = add_account(label, cookie, cookie_file, auth_user)
+            account = add_account(label, _minimal_cookie(cookie), cookie_file, auth_user)
             _detect_plan_soon(account["id"])
             return self._send_json(account, status=201)
         if path == "/admin/accounts/import":
@@ -4671,7 +4725,7 @@ class Handler(BaseHTTPRequestHandler):
                         errors.append({"line": lineno, "error": problem})
                         continue
                     try:
-                        account = add_account(label, cookie)
+                        account = add_account(label, _minimal_cookie(cookie))
                         _detect_plan_soon(account["id"])
                         created.append(account)
                     except Exception as exc:  # noqa: BLE001
@@ -4690,7 +4744,7 @@ class Handler(BaseHTTPRequestHandler):
                             continue
                     account = add_account(
                         entry.get("label", ""),
-                        entry.get("cookie", "") or "",
+                        _minimal_cookie(entry.get("cookie", "") or ""),
                         entry.get("cookie_file"),
                         entry.get("auth_user"),
                     )
@@ -5795,6 +5849,13 @@ def save_accounts(accounts):
         _json_save(_accounts_path(), accounts)
 
 
+def _minimal_cookie(cookie):
+    """Unvalidated manual/bulk input stores the proven minimal set."""
+    if cookie and capture_cookies is not None:
+        return capture_cookies.normalise_cookie_string(cookie)
+    return cookie
+
+
 def _bulk_import_error(cookie):
     """Validate one bulk-import cookie string. Returns an error string
     or None when the entry looks usable."""
@@ -5805,7 +5866,7 @@ def _bulk_import_error(cookie):
         missing = [n for n in capture_cookies.CORE_COOKIES
                    if not pairs.get(n)]
         if missing:
-            found = [n for n in capture_cookies.SESSION_COOKIES
+            found = [n for n in capture_cookies.KNOWN_COOKIES
                      if pairs.get(n)]
             return ("core Gemini cookies missing: %s (found: %s). Only "
                     "__Secure-1PSID and SAPISID are required; modern "
@@ -5820,6 +5881,10 @@ def _bulk_import_error(cookie):
 def add_account(label, cookie="", cookie_file=None, auth_user=None):
     """Create an account. Returns the public (masked) record."""
     accounts = load_accounts()
+    if cookie and capture_cookies is not None:
+        cookie = capture_cookies.heal_cookie_string(cookie)
+    if capture_cookies is not None:
+        auth_user = capture_cookies.normalise_auth_user(auth_user) or None
     account = {
         "id": "acc_%s" % uuid.uuid4().hex[:12],
         "label": label or "Account %d" % (len(accounts) + 1),
@@ -6069,9 +6134,12 @@ def _validate_account_cookies(account, force_plan=False):
     cookie = account.get("cookie", "") or ""
     if not cookie:
         return None, "account has no inline cookie to validate"
-    validated, detail = capture_cookies.validate_cookie_string(cookie)
+    validated, detail, chosen = capture_cookies.resolve_validated_cookie(
+        cookie, auth_user=_effective_auth_user(account) or None)
     now = int(time.time())
-    fields = {"last_checked": now}
+    # Persist the healed/chosen set: old large stacks self-repair,
+    # and an extended set is kept only if it is what validated.
+    fields = {"last_checked": now, "cookie": chosen}
     if validated is True:
         fields.update({"status": "active", "failures": 0,
                        "cooldown_until": None, "last_error": ""})

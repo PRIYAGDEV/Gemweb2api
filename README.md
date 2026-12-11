@@ -205,9 +205,7 @@ the small Manifest V3 extension in `extension/` can.
 It posts the Gemini session cookies your browser actually has to
 `POST /admin/capture-cookies` — only `__Secure-1PSID` and `SAPISID` are
 required, because modern Google sessions (seen live in Brave) often have no
-`SID`/`HSID`/`APISID` at all; legacy and modern (`__Secure-1PSIDTS`,
-`SIDCC`, …) cookies are included when present, and the live signed-in check
-is the judge. The server validates them, de-duplicates by account (re-importing says "already
+`SID`/`HSID`/`APISID` at all. The server validates the proven minimal set first (core + `SSID`/legacy when present); first-party extras (`__Secure-1PSIDTS/CC`, `__Secure-1PAPISID`, `SIDCC`) are only a fallback, and host-only `__Host-*` / third-party `__Secure-3P*` cookies are never sent to Gemini — replaying that whole stack got HTTP 302 live for a session that worked minimal. If the tab is `gemini.google.com/u/N/`, the extension also records that account index (`auth_user`); cookies are shared across accounts in one browser profile, so a separate profile is the reliable isolation if Gemini ever answers as the wrong account. The server validates them, de-duplicates by account (re-importing says "already
 connected", nothing is duplicated), and only ever shows a masked preview.
 The dashboard download adapts the zipped manifest's loopback
 `host_permissions` to the port the server is actually using. If you load
@@ -238,11 +236,12 @@ extension is the reliable fallback.
 ### 3. Manual cookies
 
 DevTools (F12) on gemini.google.com → Application → Cookies → copy the two
-core cookies, `__Secure-1PSID` and `SAPISID` (plus `SID`, `HSID`, `SSID`,
-`APISID`, `SIDCC`, `__Secure-1PSIDTS` and friends **if your profile has
-them** — modern sessions often do not, and that is fine), then dashboard →
+core cookies, `__Secure-1PSID` and `SAPISID` (plus `SSID` and legacy
+`SID`/`HSID`/`APISID` **if your profile has them** — do not paste the
+whole `__Secure-3P*`/`__Host-*` stack; extra names are stripped to the
+proven minimal set anyway), then dashboard →
 **Accounts → Add account** with a string like
-`SSID=...; SAPISID=...; __Secure-1PSID=...; __Secure-1PSIDTS=...`,
+`SSID=...; SAPISID=...; __Secure-1PSID=...`,
 or a file referenced by `cookie_file` in `config.json` (plain string, or
 `{"cookie": "SID=...; ...", "sapisid": "..."}`). If your Gemini URL contains
 `/u/1/`, set that account's `auth_user` index. An `xsrf` error usually means
