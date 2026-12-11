@@ -1,0 +1,38 @@
+# Gemweb2api -- Windows (Docker Desktop) first, Linux/macOS the same:
+#   docker compose up -d --build
+#   docker compose logs -f     (startup prints the admin key)
+#   http://localhost:8081/dashboard
+# State (accounts, keys, request log) lives in ./data on your machine,
+# never inside the image. Do not commit or share that folder.
+services:
+  gemini-web2api:
+    build: .
+    image: gemweb2api:latest
+    container_name: gemweb2api
+    ports:
+      # Host 8081 -> container 8081. To use another host port, change
+      # only the left side, e.g. "18081:8081". Prefix with 127.0.0.1:
+      # ("127.0.0.1:8081:8081") to keep it off your LAN.
+      - "8081:8081"
+    volumes:
+      # Persist accounts, API keys and request logs across restarts.
+      - ./data:/app/data
+      # Optional: your own config, read-only. Uncomment this and the
+      # command below. Without it the server uses defaults plus the
+      # environment variables here, and generates an admin key.
+      # - ./config.json:/app/config.json:ro
+    # command: ["python3", "gemini_web2api_extended.py", "--config", "/app/config.json"]
+    environment:
+      - GEMINI_WEB2API_HOST=0.0.0.0
+      # Env overrides (uncomment and set as needed). Prefer a .env file
+      # next to this one for anything secret -- .env is git-ignored and
+      # docker-ignored, this file is not:
+      # - GEMINI_WEB2API_API_KEYS=${GEMINI_WEB2API_API_KEYS:-}
+      # - GEMINI_WEB2API_PROXY=http://host.docker.internal:7890
+    # The image already defines a /health healthcheck and runs as a
+    # non-root user; drop privileges the server never needs.
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped

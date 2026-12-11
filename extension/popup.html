@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Gemini Web2API — Connect Account</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    width: 340px;
+    margin: 0;
+    padding: 16px;
+    font-family: -apple-system, "Segoe UI", Roboto, sans-serif;
+    font-size: 14px;
+    color: #202124;
+    background: #fff;
+  }
+  h1 { font-size: 16px; margin: 0 0 4px; }
+  p.sub { color: #5f6368; margin: 0 0 14px; line-height: 1.4; }
+  button {
+    width: 100%;
+    padding: 11px 14px;
+    border: none;
+    border-radius: 8px;
+    font-size: 15px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  button:disabled { opacity: 0.55; cursor: default; }
+  #connectBtn { background: #1a73e8; color: #fff; margin-bottom: 10px; }
+  #connectBtn:hover:not(:disabled) { background: #1765cc; }
+  #openDashBtn { background: #e8f0fe; color: #1a73e8; display: none; }
+  #status {
+    display: none;
+    margin: 10px 0;
+    padding: 10px 12px;
+    border-radius: 8px;
+    line-height: 1.45;
+    word-break: break-word;
+  }
+  #status.ok { display: block; background: #e6f4ea; color: #137333; }
+  #status.err { display: block; background: #fce8e6; color: #a50e0e; }
+  #status.info { display: block; background: #e8f0fe; color: #174ea6; }
+  #status code { font-size: 12px; }
+  label { display: block; font-size: 12px; color: #5f6368; margin: 12px 0 4px; }
+  input {
+    width: 100%;
+    padding: 8px 10px;
+    border: 1px solid #dadce0;
+    border-radius: 8px;
+    font-size: 13px;
+    font-family: inherit;
+  }
+  .hint { font-size: 12px; color: #5f6368; margin-top: 10px; line-height: 1.4; }
+  .hint a { color: #1a73e8; }
+</style>
+</head>
+<body>
+  <h1>Connect Gemini account</h1>
+  <p class="sub">Reads your signed-in Gemini cookies from this browser and
+  sends them to your local gemini-web2api server — nothing leaves your
+  machine except to your own server.</p>
+
+  <button id="connectBtn">Import</button>
+  <div id="status" role="status"></div>
+  <button id="openDashBtn">Open dashboard</button>
+
+  <label for="serverUrl">Gateway URL</label>
+  <input id="serverUrl" type="text" spellcheck="false"
+         placeholder="http://localhost:8081">
+
+  <label for="adminKey">Admin key</label>
+  <input id="adminKey" type="password" spellcheck="false" autocomplete="off"
+         placeholder="the admin key printed at server startup">
+
+  <label for="labelInput">Label (optional)</label>
+  <input id="labelInput" type="text" spellcheck="false"
+         placeholder="e.g. My laptop">
+
+  <p class="hint">Server must be running first (<code>run.bat</code> on Windows, <code>./run.sh</code> elsewhere, in the
+  project folder) and you must be signed in at
+  <a href="https://gemini.google.com" target="_blank">gemini.google.com</a>
+  in this browser. The admin key is saved only in this browser.</p>
+
+  <script src="popup.js"></script>
+</body>
+</html>

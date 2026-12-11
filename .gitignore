@@ -1,0 +1,63 @@
+# Gemweb2api -- local state and secrets must never be committed.
+# (tools/build_release.py enforces the same rules again for the zip.)
+
+# Your config and everything the server stores at runtime:
+# accounts.json (Gemini cookies), keys.json, admin_key, requests.db
+config.json
+data/
+
+# Credentials, wherever they were dropped
+cookie.txt
+cookies.txt
+cookie.json
+cookies.json
+accounts.json
+keys.json
+admin_key
+admin_key.*
+secrets.*
+credentials.json
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+.netrc
+.env
+.env.*
+!.env.example
+
+# Runtime / local files
+*.db
+*.sqlite
+*.sqlite3
+*.log
+logs/
+tmp/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.venv/
+venv/
+node_modules/
+
+# Release output (rebuilt by tools/build_release.py / the Release workflow)
+dist/
+build/
+Gemweb2api-*.zip
+Gemweb2api-*.zip.sha256
+*.zip.part
+
+# Editors / OS
+.idea/
+.vscode/
+*.swp
+*.bak
+*.orig
+.DS_Store
+Thumbs.db
+desktop.ini

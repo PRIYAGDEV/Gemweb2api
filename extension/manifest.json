@@ -1,0 +1,26 @@
+{
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Connect Gemini account"
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "gemini-web2api-connect@example.com",
+      "strict_min_version": "109.0"
+    }
+  },
+  "description": "Connect your signed-in Gemini account to your local gemini-web2api server with one click — no manual cookie copying.",
+  "host_permissions": [
+    "https://gemini.google.com/*",
+    "https://*.google.com/*",
+    "http://localhost:8081/*",
+    "http://127.0.0.1:8081/*"
+  ],
+  "manifest_version": 3,
+  "name": "Gemini Web2API — Connect Account",
+  "permissions": [
+    "cookies",
+    "storage"
+  ],
+  "version": "1.0.0"
+}
